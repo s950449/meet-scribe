@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -14,8 +15,11 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import IO, Any
 
+from meetscribe import files
 from meetscribe.agent import INSTRUCTIONS, agent_payload, save_revision
+from meetscribe.checkpoint import make_private_dir, private_opener
 from meetscribe.errors import MeetscribeError
+from meetscribe.privacy import apply_privacy_defaults
 
 # Seconds a worker gets to clean up before its process tree is killed.
 STOP_TIMEOUT = 10.0
@@ -160,14 +164,15 @@ class TranscriptionJobs:
                 "A transcription is already running or still stopping; wait or cancel it"
             )
         audio = Path(source).expanduser().resolve()
-        if not audio.exists():
+        if not files.exists(audio):
             raise MeetscribeError(f"Audio source not found: {audio}")
         remote = Path(system).expanduser().resolve() if system else None
-        if remote is not None and not remote.is_file():
+        if remote is not None and not files.is_file(remote):
             raise MeetscribeError(f"System audio not found: {remote}")
         job_id = uuid.uuid4().hex
         directory = self.root / job_id
-        directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+        make_private_dir(self.root)
+        directory.mkdir(mode=0o700)
         # -P and _worker_env keep the current directory off the module search path.
         command = [sys.executable, "-P", "-m", "meetscribe.mcp_server", "--json-events"]
         if self.config_path is not None:
@@ -184,7 +189,7 @@ class TranscriptionJobs:
             command += ["--system", str(remote)]
         if title is not None:
             command += ["--title", title]
-        with (directory / "worker.log").open("wb") as log:
+        with open(directory / "worker.log", "wb", opener=private_opener) as log:
             self.jobs[job_id] = _spawn(command, log, directory)
         return {"job_id": job_id, "status": "running"}
 
@@ -206,6 +211,9 @@ class TranscriptionJobs:
                 log.seek(0, 2)
                 log.seek(max(0, log.tell() - 8000))
                 result["error"] = log.read().decode("utf-8", errors="replace")
+        # Such as a track that was left out: the transcript itself does not say so.
+        if code == 0 and (warnings := _warnings(job.directory / "worker.log")):
+            result["warnings"] = warnings
         return result
 
     def source(self, job_id: str) -> Path:
@@ -222,6 +230,17 @@ class TranscriptionJobs:
     def close(self) -> None:
         for job_id in self.jobs:
             self.cancel(job_id)
+
+
+def _warnings(log: Path) -> list[str]:
+    found = []
+    with suppress(OSError), log.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            with suppress(ValueError):  # Other programs write to the log too.
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("status") == "warning":
+                    found.append(str(event.get("message")))
+    return found
 
 
 def _spawn(command: list[str], log: IO[bytes], directory: Path) -> Job:
@@ -314,7 +333,10 @@ def create_server(root: Path, config_path: Path | None = None) -> Any:
 
     @server.tool()
     def transcription_status(job_id: str) -> dict[str, Any]:
-        """Poll ASR status. Completed jobs can be read and polished by the agent."""
+        """Poll ASR status. Completed jobs can be read and polished by the agent.
+
+        Tell the user about any ``warnings``, such as a track without audio.
+        """
         return jobs.status(job_id)
 
     @server.tool()
@@ -372,6 +394,7 @@ def serve(root: Path, config_path: Path | None = None) -> None:
 
 def _worker(args: list[str]) -> None:
     """Run the CLI as a worker that stops when its server cancels it or goes away."""
+    apply_privacy_defaults()
     stopping = Event()
     signal.signal(signal.SIGINT, signal.default_int_handler)
     if sys.platform == "win32":  # The server's job object covers the rest.

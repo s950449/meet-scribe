@@ -657,3 +657,15 @@ def test_only_entries_with_a_destination_suggest_their_own_config(
     assert "queued under" in errors[0] and "--send-here" in errors[0]
     assert "queued under" not in errors[1]
     assert "meetscribe publish --flush --send-here old.json" in errors[1]
+
+
+def test_entry_name_cannot_leave_the_outbox() -> None:
+    config = _webhook_config(DOWN)
+    usual = {"started_at": "2026-01-02T10:00:00+08:00", "id": "0123456789abcdef"}
+    name = publish._entry_name(usual, config)
+    assert name.startswith("2026-01-02T100000+0800-0123456789abcdef-")
+    for bad in ("../../x", "/etc/x", "C:\\x", "a\0b", "..", "長" * 300, "x" * 300):
+        for key in usual:
+            name = publish._entry_name({**usual, key: bad}, config)
+            assert Path(name).name == name and "\\" not in name and "\0" not in name
+            assert not name.startswith(".") and len(name.encode()) < 128

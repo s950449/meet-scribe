@@ -22,7 +22,8 @@ from meetscribe.events import ProgressEvent, StdioSink
 from meetscribe.hardware import detect_hardware, recommended_asr, recommended_capture
 from meetscribe.llm.profiles import select_active_llm
 from meetscribe.net import display_url
-from meetscribe.pipeline import record_audio, run_meeting, summarize_file
+from meetscribe.pipeline import check_output, record_audio, run_meeting, summarize_file
+from meetscribe.privacy import apply_privacy_defaults
 from meetscribe.probe import describe_backend
 from meetscribe.publish import count_matching, flush_command, flush_outbox, publish_note
 from meetscribe.registry import build_registry
@@ -68,6 +69,7 @@ def main(
     """Local meeting capture, transcription, and summary."""
 
     del version
+    apply_privacy_defaults()
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config
     ctx.obj["json_events"] = json_events
@@ -145,7 +147,11 @@ def transcribe(
     ] = None,
     output: Annotated[
         Path | None,
-        typer.Option("--output", "-o", help="Markdown path. A JSON sidecar is written beside it."),
+        typer.Option(
+            "--output",
+            "-o",
+            help="Markdown path; .md is added to other names. A JSON sidecar is written beside it.",
+        ),
     ] = None,
     title: Annotated[str | None, typer.Option("--title", help="Meeting title.")] = None,
     asr_backend: Annotated[
@@ -393,6 +399,8 @@ def run(
         _apply_no_polish(config, no_polish)
         mic = source
         if mic is None:
+            if output is not None:
+                check_output(output)  # Before the meeting rather than after it.
             mic = record_audio(config, output_dir, duration_s=duration, live=live, sink=sink)
         result = run_meeting(
             config,
@@ -489,7 +497,14 @@ def _publish(
         return
     if outcome.sent:
         sink.emit(ProgressEvent(stage="publish", event="log", message=f"Published {note.name}"))
-        queued = count_matching(config)
+        try:
+            queued = count_matching(config)
+        except MeetscribeError as exc:  # The note is delivered all the same.
+            message = f"{exc}. Older notes may still be queued there."
+            sink.emit(
+                ProgressEvent(stage="publish", event="log", status="warning", message=message)
+            )
+            return
         if queued:
             sink.emit(
                 ProgressEvent(
@@ -563,7 +578,9 @@ def backends(
                 "platforms": list(spec.platforms),
             }
             for spec in registry.list()
-            for status in (describe_backend(spec, hardware),)
+            for status in (
+                describe_backend(spec, hardware, whisper_cpp_bin=config.asr.whisper_cpp_bin),
+            )
         ],
     }
     if ctx.obj.get("json_events"):
@@ -610,7 +627,10 @@ def _llm_info(config: AppConfig) -> dict[str, object]:
 
 def _config(ctx: typer.Context, **overrides: object) -> AppConfig:
     cleaned = {key: value for key, value in overrides.items() if value is not None}
-    return load_config(ctx.obj.get("config_path"), overrides=cleaned)
+    config = load_config(ctx.obj.get("config_path"), overrides=cleaned)
+    for warning in config.warnings:
+        typer.echo(f"Warning: {warning}", err=True)  # stdout may carry JSON or MCP messages.
+    return config
 
 
 def _apply_no_polish(config: AppConfig, no_polish: bool) -> None:

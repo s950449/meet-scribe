@@ -130,13 +130,15 @@ def test_live_recording_survives_failing_asr_and_stops_its_worker(tmp_path: Path
         )
     config = AppConfig(capture=CaptureSettings(backend="fake"))
     config.asr.backend = "fake"
+    earlier = set(threading.enumerate())  # A failed test may have left a worker.
     results = [
         record_audio(config, tmp_path / name, registry=registry, duration_s=0, live=live)
         for name, live in (("live", True), ("plain", False))
     ]
     for name in ("mic.wav", "system.wav"):
         assert (results[0] / name).read_bytes() == (results[1] / name).read_bytes()
-    assert not [t for t in threading.enumerate() if t.name == "meetscribe-live"]
+    new = set(threading.enumerate()) - earlier
+    assert not [thread for thread in new if thread.name == "meetscribe-live"]
 
 
 def test_worker_transcribes_on_its_own_thread() -> None:

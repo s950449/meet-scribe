@@ -65,6 +65,20 @@ The original file is preserved. Decoding uses a temporary 16 kHz mono WAV that
 is removed afterward. If ffmpeg is missing or cannot decode an audio stream,
 the command reports the problem rather than treating the file as silence.
 
+ffmpeg accepts media containers only (such as m4a, mp4, mov, mkv, webm, mp3, ogg,
+opus, flac, aac, amr, wma, wav, flv, and ts). Playlists are refused, because they
+can make it open other files. On Windows, `ffmpeg` and `whisper-cli` in the
+current directory are ignored; put them on `PATH`.
+
+Each file may hold up to 24 hours of audio. `MEETSCRIBE_MAX_AUDIO_HOURS` changes
+that, up to 37. Sample rates from 4 kHz to 384 kHz are supported; files that
+ffmpeg decodes are not checked for this. If the temporary directory is too small
+for decoding, set `TMPDIR` to another one. A WAV that is cut off, or whose header
+was never completed, is transcribed as far as it goes, with a warning. If one of two
+tracks is empty, the other is transcribed, also with a warning, and its speaker is
+labelled `SPEAKER_00` instead of `Me` or `Remote`; without any audio, the command
+stops with an error.
+
 ## Commands
 
 ```bash
@@ -82,6 +96,24 @@ meetscribe --json-events run mic.wav -o notes/weekly.md
 
 `transcribe` writes the transcript and skips the summary. `summarize` reads the JSON sidecar and rewrites the Markdown. `run` does both. `record` captures until Ctrl+C, or until `--duration` seconds. `--live` prints partial segments while the take is running; the finished wavs are still what diarization and the Markdown note use.
 
+### Output files
+
+`-o notes/weekly.md` writes the note and its sidecar `notes/weekly.json`. A name
+that does not end in `.md` or `.markdown` gets `.md` added: `-o 2026.12.24` writes
+`2026.12.24.md` and `2026.12.24.json`.
+
+Running a command again replaces its own note and sidecar. Any other file is
+kept: the command stops before transcription, and `run` before recording, if the
+`.json` file is not a meetscribe transcript, or if the Markdown file has none
+beside it or is not a meetscribe note. A note is recognized by its line with the
+meeting's time (`- **時間**：2026-01-02 09:30`) or by a speaker heading with times, so
+keep one of them when you edit it. Choose another name, or move that file away.
+The command also stops early if the location cannot be written.
+
+On Linux and macOS, new recordings, notes, checkpoints, and kept audio are
+readable only by you (files 0600, directories 0700). Directories that already
+exist keep their permissions, and so do files from earlier versions.
+
 ### Recover an interrupted run
 
 `run` and `transcribe` save completed stages so a failed LLM request does not
@@ -97,12 +129,18 @@ meetscribe run meeting.m4a -o notes/meeting.md --work-dir notes/meeting-work --r
 Use the original source, options, and work directory when resuming. Changed
 input or settings invalidate affected stages and their downstream results.
 Without `--resume`, the command starts fresh. A missing, corrupt, or incompatible
-checkpoint produces an explicit error.
+checkpoint produces an explicit error. Another diarization model or revision, or
+other default model revisions in a new meetscribe version, also repeat the stage
+that uses them. Checkpoints from earlier versions do not name their models: their
+transcripts are reused, and so are their speaker turns unless you chose another
+model than the default. If the LLM gave no usable text for any
+utterance, resuming asks it again.
 
 With `-o notes/meeting.md`, the default work directory is
 `notes/meeting.md.work`; otherwise it is under the configured output directory's
-`.meetscribe-work/`, keyed by the source path. Work directories retain
-transcripts after success or failure; remove them when you no longer need to
+`.meetscribe-work/`, keyed by the source path. Earlier versions named it after the
+`-o` value alone, such as `weekly.txt.work`; `--resume` still finds that if it holds results for the same recording. Work
+directories retain transcripts after success or failure; remove them when you no longer need to
 resume. They do not store API keys or Hugging Face tokens. For a recording made
 by `run`, pass the saved recording directory as the source when resuming. `run`
 prints that directory when recording starts and ends, and again with the work
@@ -198,6 +236,8 @@ src/meetscribe/
   config.py         TOML, env, CLI overrides
   registry.py       backend factories
   hardware.py       Apple Silicon / Intel iGPU defaults
+  hub.py            pinned Hugging Face models, local cache first
+  privacy.py        usage reporting off in optional packages
   merge.py          speaker assignment
   document.py       JSON sidecar
   audio/            capture, host-clock sync, platform recorders
@@ -228,12 +268,11 @@ Breeze-ASR-25 is a Transformers Whisper checkpoint. faster-whisper substitutes l
 MLX, on Apple Silicon. The default repo is already converted, so this is only for a local rebuild:
 
 ```bash
-uv run python scripts/convert_mlx.py
 git clone https://github.com/ml-explore/mlx-examples.git
-uv run python scripts/convert_mlx.py --convert \
-  --convert-script mlx-examples/whisper/convert.py \
-  --torch-name-or-path MediaTek-Research/Breeze-ASR-25 \
-  --mlx-path ~/.cache/meetscribe/models/breeze-asr-25-mlx
+git -C mlx-examples checkout 796f5b53cab69a3d48a44233ce21aae889e94a08
+uv run --no-project --python 3.12 --exclude-newer 2026-12-20T00:00:00Z \
+  --with mlx-whisper==0.4.3 python scripts/convert_mlx.py --convert \
+  --convert-script mlx-examples/whisper/convert.py
 ```
 
 The converter sometimes writes `model.safetensors`. mlx-whisper loads `weights.safetensors`. The script renames it. Known public weights: `schsu/breeze-asr-25-mlx` and `mlx-community/whisper-large-v3-turbo`.
@@ -241,11 +280,17 @@ The converter sometimes writes `model.safetensors`. mlx-whisper loads `weights.s
 GGML / Vulkan:
 
 ```bash
-python scripts/convert_ggml.py
-# large-v3-turbo without a conversion: download ggml-large-v3-turbo.bin from
-# https://huggingface.co/ggerganov/whisper.cpp into ~/.cache/meetscribe/models/
+# large-v3-turbo without a conversion:
+curl -L --create-dirs -o ~/.cache/meetscribe/models/ggml-large-v3-turbo.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin
+# Breeze-ASR-25:
 git clone https://github.com/ggml-org/whisper.cpp.git
-uv run --with huggingface_hub --with torch --with transformers python scripts/convert_ggml.py --convert --whisper-cpp whisper.cpp
+git -C whisper.cpp checkout 96ec4d9823e9d0211944172da35f9f29134af990  # v1.9.6
+git clone https://github.com/openai/whisper.git
+git -C whisper checkout 31243bad24cc746f07d4c8bfdd2d974872cb1803  # v20250625
+uv run --no-project --python 3.12 --exclude-newer 2026-12-20T00:00:00Z \
+  --with huggingface_hub==2.8.0 --with torch==2.16.0 --with transformers==5.27.1 \
+  python scripts/convert_ggml.py --convert --whisper-cpp whisper.cpp --whisper-repo whisper
 cmake -B whisper.cpp/build -S whisper.cpp -DGGML_VULKAN=1
 cmake --build whisper.cpp/build --target whisper-cli -j
 export MEETSCRIBE_WHISPER_CPP="$PWD/whisper.cpp/build/bin/whisper-cli"
@@ -254,7 +299,7 @@ export MEETSCRIBE_WHISPER_CPP="$PWD/whisper.cpp/build/bin/whisper-cli"
 A Vulkan-enabled Python binding, instead of the CLI:
 
 ```bash
-GGML_VULKAN=1 uv pip install --no-binary pywhispercpp pywhispercpp
+GGML_VULKAN=1 uv pip install --no-binary pywhispercpp pywhispercpp==1.5.1
 ```
 
 The stock pywhispercpp wheel is CPU. `meetscribe backends` says whether a Vulkan ICD was found. `whisper-cli` wins over pywhispercpp when `MEETSCRIBE_WHISPER_CPP` or `whisper-cli` is on `PATH`.
@@ -263,12 +308,54 @@ OpenVINO:
 
 ```bash
 uv sync --extra openvino
-uv run --with "optimum-intel[openvino]" python scripts/export_openvino.py --convert
-uv run --with "optimum-intel[openvino]" python scripts/export_openvino.py --model openai/whisper-large-v3-turbo --convert
+uv run --no-project --python 3.12 --exclude-newer 2026-12-20T00:00:00Z \
+  --with "optimum-intel[openvino]==2.4.1" --with openvino==2026.4.1 \
+  --with openvino-tokenizers==2026.4.1.0 python scripts/export_openvino.py --convert
+# Add --model openai/whisper-large-v3-turbo for the fallback checkpoint.
 uv run meetscribe transcribe meeting.wav --asr-backend openvino
 ```
 
 `auto` picks `GPU` when OpenVINO lists one, otherwise CPU. Override with `MEETSCRIBE_OPENVINO_DEVICE=CPU` or `[asr] openvino_device`.
+
+The scripts download a pinned commit of Breeze-ASR-25 and large-v3-turbo; `--revision` selects another. They skip pickle weights (`pytorch_model*.bin`) unless you pass `--allow-pickle`, and `export_openvino.py` runs code from the model repository only with `--trust-remote-code`. Both options let the model author run code on your computer. `--exclude-newer` keeps the indirect dependencies at versions from that date.
+
+## Network use
+
+Recording, speech recognition, and diarization run on this computer. By default, meetscribe makes only these requests:
+
+| When | Host | What is sent |
+| --- | --- | --- |
+| First use of a `faster-whisper` or `mlx-whisper` model | `huggingface.co` and its download servers | Model name and revision, and library versions. No token |
+| Each load of a `faster-whisper` model of your own that has no `tokenizer.json` | The same | A request for the tokenizer of `openai/whisper-tiny` |
+| First use of `pyannote` | The same | The same, plus `HF_TOKEN` |
+| Polishing and summary | `[llm].base_url`, by default a server on this computer | Transcript text, title, and speaker names |
+| `openai-api` ASR, only when selected | `[asr].server_url`, by default a server on this computer | Audio |
+| Publishing, only when configured | Slack or `[publish].url` | The note |
+| `uv sync` and `uv run` | PyPI | Package names, when something is missing |
+| `scripts/start-localai.sh --install-backends` | Docker Hub and `quay.io` | Image names and digests |
+
+If you set one of these URLs to a remote server, that server receives the content. `openvino`, `vulkan`, and `whisper.cpp` only read converted files and download nothing.
+
+A model in the Hugging Face cache is used without a request. Otherwise a message names the host before the download. The default models are pinned to one commit. To choose another, add it to the model id, as in `--asr-model Systran/faster-whisper-small@<commit>`; for pyannote, set `MEETSCRIBE_DIARIZATION_MODEL`. If the cache holds only another commit, meetscribe stops and shows both choices. An interrupted download continues on the next run, unless the cache also holds another complete commit. Your own model ids are not pinned, and a cached copy of one is not updated. pyannote models are Python pickles that can run code when they are loaded, so use only ones that you trust.
+
+A local model needs a path that starts with `./`, `../`, `~`, or `/`. Any other name is a model id, even if a directory with that name exists.
+
+meetscribe turns off usage reporting in pyannote.audio (which includes the length of each recording), ONNX Runtime, Hugging Face, and OpenVINO, and does not send a stored Hugging Face login. To change that, set `PYANNOTE_METRICS_ENABLED`, `ORT_DISABLE_TELEMETRY`, `HF_HUB_DISABLE_TELEMETRY`, or `HF_HUB_DISABLE_IMPLICIT_TOKEN` yourself; a private model of your own needs `HF_HUB_DISABLE_IMPLICIT_TOKEN=0`. OpenVINO has no such variable, so meetscribe blocks its `openvino_telemetry` package inside its own process. Importing meetscribe as a library changes nothing. Call this before importing any of those packages:
+
+```python
+from meetscribe.privacy import apply_privacy_defaults
+
+apply_privacy_defaults()
+```
+
+To work offline, transcribe once with each model while connected, and then:
+
+```bash
+export HF_HUB_OFFLINE=1
+uv run --offline --no-sync meetscribe transcribe meeting.wav --no-polish
+```
+
+`run` also works offline when the LLM server is on this computer. pyannote still needs `HF_TOKEN` to be set, but does not send it.
 
 ## Recording
 
@@ -389,7 +476,11 @@ A missing default file is fine. A path you named yourself must exist. Copy `exam
 
 Precedence is defaults, then TOML, then `MEETSCRIBE_ASR_BACKEND`, `MEETSCRIBE_ASR_MODEL`, `MEETSCRIBE_DIARIZATION`, `MEETSCRIBE_LLM_MODEL`, and `OPENAI_BASE_URL`, then CLI flags.
 
-Secrets are read from the environment at call time. `api_key` and `hf_token` in the TOML file are rejected. The variable name is configurable:
+Secrets are read from the environment at call time. A setting in the TOML file whose name looks like a secret, such as `api_key`, `hf_token`, or `auth`, is an error, and so is any unknown setting that ends in `key`. Other unknown settings are ignored with a warning, so a typo does not go unnoticed.
+
+A warning also appears when `[llm].base_url`, `[asr].server_url`, or the webhook URL uses plain `http` to another computer. That is fine inside an encrypted network such as WireGuard; otherwise use `https`.
+
+The names of the secret variables are configurable. Settings that end in `_env` take a variable name, and anything else there, such as the secret itself, is an error:
 
 ```toml
 [llm]
@@ -690,7 +781,7 @@ ASR 額外套件仍需安裝，例如 Apple Silicon：`uv sync --extra mcp --ext
 | MCP tool | 用途 |
 | --- | --- |
 | `start_transcription(source, system?, title?)` | 啟動本機音檔／錄音目錄的 ASR，立即回傳 job_id |
-| `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄 |
+| `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄；完成時若有警告（例如某一軌沒有聲音）列在 `warnings` |
 | `read_transcript(job_id, offset=0, limit=100)` | 分頁讀取原稿、片段 ID 與 source_revision；limit 最大 500 |
 | `save_agent_revision(job_id, source_revision, edits, summary?)` | 另存 agent 潤飾與摘要結果 |
 | `cancel_transcription(job_id)` | 終止轉錄與其子程序（如 ffmpeg），保留檔案供檢查 |

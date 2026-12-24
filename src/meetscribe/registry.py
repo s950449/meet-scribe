@@ -10,6 +10,7 @@ from pathlib import Path
 from meetscribe.config import AppConfig
 from meetscribe.errors import UnknownBackend
 from meetscribe.hardware import HardwareInfo, recommended_asr, recommended_capture
+from meetscribe.programs import user_path
 
 Factory = Callable[[AppConfig], object]
 
@@ -269,7 +270,7 @@ def _model_dir(config: AppConfig) -> Path:
     from meetscribe.asr.models import default_model_dir
 
     if config.asr.model_dir:
-        return Path(config.asr.model_dir).expanduser()
+        return user_path(config.asr.model_dir, "MEETSCRIBE_MODEL_DIR or [asr].model_dir")
     return default_model_dir()
 
 

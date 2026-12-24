@@ -6,14 +6,14 @@ A take is ``mic.wav``, ``system.wav``, and the ``session.json`` written when it 
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import count
 from pathlib import Path
 
-from meetscribe.checkpoint import lock_exclusive
+from meetscribe import files
+from meetscribe.checkpoint import lock_exclusive, make_private_dir, private_opener
 from meetscribe.errors import AudioError
 
 TRACK_IDS = ("mic", "system")
@@ -26,7 +26,7 @@ def ensure_unused(directory: Path) -> None:
     """Refuse a directory that already holds any part of a take."""
 
     for name in (*TRACK_FILES, MANIFEST):
-        if os.path.lexists(directory / name):
+        if files.exists(directory / name, follow_symlinks=False):
             raise AudioError(
                 f"{directory} already holds a recording ({name}). Choose another --output-dir."
             )
@@ -41,8 +41,8 @@ def claim_recording(directory: Path) -> Iterator[None]:
     """
 
     ensure_unused(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / CLAIM).open("a+b") as handle:
+    make_private_dir(directory)
+    with open(directory / CLAIM, "a+b", opener=private_opener) as handle:
         try:
             lock_exclusive(handle)
         except BlockingIOError as exc:
@@ -59,12 +59,12 @@ def claim_recording(directory: Path) -> Iterator[None]:
 def new_recording_dir(root: Path) -> Path:
     """Create a timestamped directory that no other recorder has."""
 
-    root.mkdir(parents=True, exist_ok=True)
+    make_private_dir(root)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     for number in count(1):
         directory = root / (stamp if number == 1 else f"{stamp}-{number}")
         try:
-            directory.mkdir()
+            directory.mkdir(mode=0o700)
         except FileExistsError:
             continue
         return directory
@@ -78,7 +78,7 @@ def listed_tracks(directory: Path) -> tuple[str, ...] | None:
     """
 
     path = directory / MANIFEST
-    if not os.path.lexists(path):
+    if not files.exists(path, follow_symlinks=False):
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))

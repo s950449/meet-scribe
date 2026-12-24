@@ -25,6 +25,7 @@ from meetscribe.audio.sync import SyncedWavSession
 from meetscribe.audio.windows import WindowsCapture, _open_wasapi, list_wasapi_devices
 from meetscribe.cli import app
 from meetscribe.errors import AudioError, MeetscribeError
+from meetscribe.probe import system_audio_path
 
 posix = pytest.mark.skipif(os.name == "nt", reason="uses executable scripts")
 
@@ -665,6 +666,35 @@ def test_macos_configured_helper_must_exist(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/other-helper")
     with pytest.raises(AudioError, match="MEETSCRIBE_SYSTEM_AUDIO_BIN is not a file"):
         MacOSCapture(mic_opener=lambda *a: pytest.fail("opened")).record(tmp_path / "take")
+
+
+@pytest.mark.parametrize("value", ["./helper", "helper", "~/helper"])
+def test_macos_configured_helper_is_never_looked_up_on_path(
+    tmp_path: Path, monkeypatch, value: str
+) -> None:
+    here, installed = tmp_path / "here", tmp_path / "bin"
+    for directory in (here, installed):
+        directory.mkdir()
+        (directory / "helper").write_text("")
+        (directory / "helper").chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("HOME", str(here))
+    monkeypatch.setenv("USERPROFILE", str(here))
+    monkeypatch.setenv("PATH", str(installed))
+    monkeypatch.setenv("MEETSCRIBE_SYSTEM_AUDIO_BIN", value)
+    started = []
+
+    def refuse(binary, *args):
+        started.append(binary)
+        raise AudioError("stop")
+
+    def mic(*args):
+        return SimpleNamespace(stop=lambda: None, close=lambda: None)
+
+    monkeypatch.setattr("meetscribe.audio.macos._SystemHelper", refuse)
+    with pytest.raises(AudioError, match="stop"):
+        MacOSCapture(mic_opener=mic).record(tmp_path / "take", duration_s=0)
+    assert started == [str(here / "helper")] == [system_audio_path()]
 
 
 @posix

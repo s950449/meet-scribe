@@ -13,6 +13,7 @@ entries that match the current config.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -28,7 +29,13 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import IO
 
-from meetscribe.checkpoint import atomic_text, lock_exclusive
+from meetscribe import files
+from meetscribe.checkpoint import (
+    atomic_text,
+    lock_exclusive,
+    make_private_dir,
+    private_opener,
+)
 from meetscribe.config import AppConfig
 from meetscribe.document import load_document
 from meetscribe.errors import MeetscribeError
@@ -74,7 +81,7 @@ def default_outbox(environ: Mapping[str, str] | None = None, home: Path | None =
 
 
 def build_payload(markdown_path: Path, json_path: Path | None = None) -> dict[str, object]:
-    if not markdown_path.is_file():
+    if not files.is_file(markdown_path):
         raise MeetscribeError(f"Meeting note not found: {markdown_path}")
     sidecar = json_path or markdown_path.with_suffix(".json")
     document = load_document(sidecar)
@@ -142,9 +149,11 @@ def check_publish_config(config: AppConfig) -> None:
     if config.publish.kind == "slack":
         validate_targets(config.publish.slack_targets)
         if not config.slack_token():
-            raise MeetscribeError(
-                f"Set the Slack bot token in ${config.publish.slack_token_env} (xoxb-…)."
-            )
+            name = config.publish.slack_token_env
+            # Printed only if it cannot be a token that was put there by mistake.
+            usual = re.fullmatch(r"[A-Z_][A-Z0-9_]*", name)
+            where = f"${name}" if usual else "the variable named by [publish].slack_token_env"
+            raise MeetscribeError(f"Set the Slack bot token in {where} (xoxb-…).")
     else:
         _publish_url(config)
 
@@ -208,7 +217,7 @@ def publish_note(
         directory = outbox or default_outbox()
         queued = directory / _entry_name(payload, config)
         try:
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            make_private_dir(directory)
             with _editing(directory):
                 _write_entry(queued, _entry(payload, config, exc.remaining))
         except OSError as queue_error:
@@ -241,7 +250,7 @@ def flush_outbox(
 
     check_publish_config(config)
     directory = outbox or default_outbox()
-    if not directory.is_dir():
+    if not files.is_dir(directory):
         _forced_names(send_here, directory)
         return 0, []
     try:
@@ -321,7 +330,13 @@ def _flush(config: AppConfig, directory: Path, forced: set[str]) -> tuple[int, l
 
 def pending(outbox: Path | None = None) -> list[Path]:
     directory = outbox or default_outbox()
-    return sorted(directory.glob("*.json")) if directory.is_dir() else []
+    if not files.is_dir(directory):
+        return []
+    try:  # Path.glob would find nothing in a directory that cannot be read.
+        names = fnmatch.filter(os.listdir(directory), "*.json")
+    except OSError as exc:
+        raise MeetscribeError(f"Cannot read the outbox {directory}: {exc.strerror}") from exc
+    return sorted(directory / name for name in names)
 
 
 def count_matching(config: AppConfig, outbox: Path | None = None) -> int:
@@ -430,7 +445,9 @@ def _entry_name(payload: Mapping[str, object], config: AppConfig) -> str:
     route = "\0".join([destination_fingerprint(config), *targets])
     suffix = hashlib.sha256(route.encode()).hexdigest()[:8]
     started = str(payload.get("started_at", "")).replace(":", "")
-    return f"{started}-{payload['id']}-{suffix}.json"
+    # Both are safe in a payload built from a note; no other text may become part of a path.
+    name = re.sub(r"[^0-9A-Za-z.+-]", "_", f"{started}-{payload['id']}")
+    return f"{name[:100].lstrip('.')}-{suffix}.json"
 
 
 def _publish_url(config: AppConfig) -> str:
@@ -471,7 +488,7 @@ def _lock(path: Path, wait: float = 0.0) -> IO[bytes]:
     """Return the locked file; closing it releases the lock."""
 
     deadline = time.monotonic() + wait
-    handle = path.open("a+b")
+    handle = open(path, "a+b", opener=private_opener)  # noqa: SIM115
     while True:
         try:
             lock_exclusive(handle)

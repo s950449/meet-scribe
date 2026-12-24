@@ -7,9 +7,10 @@ does not load a GPU driver. ``None`` means the probe could not decide.
 from __future__ import annotations
 
 import platform
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
+
+from meetscribe.programs import find_program
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +84,7 @@ def detect_intel_igpu(sysfs: Path | None = None) -> bool | None:
 def detect_vulkan_loader() -> bool:
     """Return True when a Vulkan loader or ICD is visible. This is not a GPU benchmark."""
 
-    if shutil.which("vulkaninfo"):
+    if find_program("vulkaninfo"):
         return True
     icd = Path("/usr/share/vulkan/icd.d")
     return bool(icd.is_dir() and any(icd.glob("*.json")))

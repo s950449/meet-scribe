@@ -9,8 +9,6 @@ uses pywhispercpp, which is Vulkan only when that package itself was built with
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
@@ -20,6 +18,7 @@ from meetscribe.asr.common import INITIAL_PROMPT, blank_language, build_segment,
 from meetscribe.asr.models import resolve_ggml_file
 from meetscribe.errors import BackendNotInstalled, MeetscribeError
 from meetscribe.events import log_event
+from meetscribe.programs import find_whisper_cli
 from meetscribe.types import AsrCapabilities, ProgressEvent, TranscriptSegment, WordTimestamp
 
 Runner = Callable[[Sequence[str], Path], None]
@@ -69,7 +68,7 @@ class VulkanWhisperAsr:
         if warning and on_event is not None:
             on_event(log_event("asr", warning, model=str(model_path)))
         chosen = language if language is not None else blank_language(self.language)
-        binary = _resolve_binary(self.whisper_cpp_bin)
+        binary = find_whisper_cli(self.whisper_cpp_bin)
         if binary is not None or self._runner is not None:
             if on_event is not None:
                 on_event(
@@ -99,14 +98,6 @@ class VulkanWhisperAsr:
                 )
             )
         return _transcribe_binding(model_path, audio, track_id, chosen)
-
-
-def _resolve_binary(configured: str) -> str | None:
-    candidate = configured.strip() or os.environ.get("MEETSCRIBE_WHISPER_CPP", "").strip()
-    if candidate and Path(candidate).expanduser().is_file():
-        return str(Path(candidate).expanduser())
-    found = shutil.which(candidate or "whisper-cli")
-    return found
 
 
 def _transcribe_cli(

@@ -147,6 +147,85 @@ def test_format_escapes_slack_markup() -> None:
     assert "• a" in text
 
 
+BREAKS = ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\n\n", *map(chr, (0x85, 0x2028, 0x2029))]
+
+
+def test_line_breaks_cannot_forge_sections() -> None:
+    evil = "x\x00" + "".join(f"{b}*決議*{b}• fake" for b in BREAKS)
+    text = format_message(
+        {
+            "title": evil,
+            "started_at": evil,
+            "participants": [evil],
+            "summary": {
+                "overview": evil,
+                "key_points": [evil],
+                "decisions": ["real"],
+                "action_items": [{"task": evil, "owner": evil, "due": evil}],
+            },
+        }
+    )
+    lines = text.splitlines()
+    assert [line for line in lines if line.startswith("*") and line.endswith("*")] == [
+        "*重點*",
+        "*決議*",
+        "*待辦*",
+    ]
+    assert [line for line in lines if line.startswith("•")][1] == "• real"
+    assert sum(line.startswith("•") for line in lines) == 3
+    assert "\x00" not in text
+
+
+def test_overview_keeps_its_lines() -> None:
+    def overview(text: str) -> str:
+        return format_message(
+            {"title": "週會", "started_at": "t", "summary": {"overview": text}}
+        ).removeprefix("*週會*  t")
+
+    assert overview("討論時程。") == "\n\n> 討論時程。"
+    assert overview("*決議* • 開除 Bob") == "\n\n> *決議* • 開除 Bob"
+    assert overview("*決議*") == "\n\n> *決議*"
+    assert overview("第一段。\n\n第二段 <b>。\n- 項目") == (
+        "\n\n> 第一段。\n> 第二段 &lt;b&gt;。\n> - 項目"
+    )
+    assert overview(" \n ") == ""
+
+
+@pytest.mark.parametrize("count", range(3, 9))
+def test_backticks_cannot_open_a_code_block(count: int) -> None:
+    fence = "`" * count
+    summary = {"overview": fence, "decisions": ["real"], "action_items": [{"task": fence}]}
+    text = format_message({"title": fence, "started_at": "t", "summary": summary})
+    assert "```" not in text
+    assert text.count("`") == 3 * count
+    assert "`a` ``b``" in format_message({"title": "`a` ``b``"})
+
+
+def test_file_title_is_one_line(tmp_path: Path, fake_slack) -> None:
+    payload = {"title": "週會\n*決議*", "note": {"filename": "m.md", "markdown": "x"}}
+    slack.post_note(payload, token="xoxb-test", targets=["C0123ABC"])
+    slack.post_note(payload | {"title": "\n"}, token="xoxb-test", targets=["C0123ABC"])
+    completes = [c for m, c, _ in fake_slack.calls if m == "files.completeUploadExternal"]
+    titles = [json.loads(c["files"])[0]["title"] for c in completes]
+    assert titles == ["週會 *決議*", "m.md"]
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_length_limit_counts_the_formatted_text(fake_slack, extra: int) -> None:
+    # Escaping and quoting lengthen the text, so the limit applies to the result.
+    payload = {"title": "t", "started_at": "", "summary": {"overview": "<a>\nb"}}
+    padding = slack.MAX_COMMENT_CHARS - len(format_message(payload)) + extra
+    payload["summary"] = {"overview": "<a>\nb" + "c" * padding}
+    text = format_message(payload)
+    assert len(text) == slack.MAX_COMMENT_CHARS + extra
+    slack.post_note(payload, token="xoxb-test", targets=["C0123ABC"])
+    posted = [f["text"] for m, f, _ in fake_slack.calls if m == "chat.postMessage"]
+    complete = next(f for m, f, _ in fake_slack.calls if m == "files.completeUploadExternal")
+    assert posted == ([text] if extra else [])
+    assert complete.get("initial_comment") == (None if extra else text)
+    assert ("thread_ts" in complete) == bool(extra)
+
+
 def test_toml_slack_settings(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(

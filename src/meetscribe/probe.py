@@ -10,9 +10,10 @@ import importlib.util
 import os
 import shutil
 from dataclasses import dataclass
-from pathlib import Path
 
+from meetscribe.errors import MeetscribeError
 from meetscribe.hardware import HardwareInfo, detect_vulkan_loader
+from meetscribe.programs import find_system_audio, find_whisper_cli
 from meetscribe.registry import BackendSpec
 
 
@@ -52,23 +53,19 @@ def vulkan_loader_present() -> bool:
     return detect_vulkan_loader()
 
 
-def whisper_cli_path() -> str | None:
-    configured = os.environ.get("MEETSCRIBE_WHISPER_CPP", "").strip()
-    if configured and Path(configured).expanduser().is_file():
-        return str(Path(configured).expanduser())
-    return shutil.which("whisper-cli")
-
-
 def system_audio_path() -> str | None:
-    """The macOS helper that recording would use. A configured path never falls back to PATH."""
-    configured = os.environ.get("MEETSCRIBE_SYSTEM_AUDIO_BIN", "").strip()
-    if configured:
-        helper = Path(configured).expanduser()
-        return str(helper) if helper.is_file() else None
-    return shutil.which("meetscribe-system-audio")
+    """The macOS helper that recording would use, or None if it would stop with an error."""
+    try:
+        return find_system_audio()
+    except MeetscribeError:
+        return None
 
 
-def describe_backend(spec: BackendSpec, hardware: HardwareInfo) -> BackendStatus:
+def describe_backend(
+    spec: BackendSpec, hardware: HardwareInfo, *, whisper_cpp_bin: str = ""
+) -> BackendStatus:
+    """``whisper_cpp_bin`` is the setting of that name, which transcription uses too."""
+
     if not spec.implemented:
         return BackendStatus(
             False,
@@ -84,15 +81,21 @@ def describe_backend(spec: BackendSpec, hardware: HardwareInfo) -> BackendStatus
         else:
             reason = f"not usable on {hardware.system} {hardware.machine}"
         return BackendStatus(True, spec.dependency_present(), False, False, reason)
-    reason = _runtime_reason(spec, hardware)
-    dependency = spec.dependency_present() or _extra_runtime(spec)
+    whisper_cli = None
+    if spec.name in {"vulkan", "whisper.cpp"}:
+        try:
+            whisper_cli = find_whisper_cli(whisper_cpp_bin)
+        except MeetscribeError as exc:  # Transcription stops with it, too.
+            return BackendStatus(True, spec.dependency_present(), True, False, str(exc))
+    reason = _runtime_reason(spec, hardware, whisper_cli)
+    dependency = spec.dependency_present() or _extra_runtime(spec, whisper_cli)
     usable = _is_usable(spec, hardware, dependency)
     return BackendStatus(True, dependency, True, usable, reason)
 
 
-def _extra_runtime(spec: BackendSpec) -> bool:
+def _extra_runtime(spec: BackendSpec, whisper_cli: str | None) -> bool:
     if spec.name in {"vulkan", "whisper.cpp"}:
-        return whisper_cli_path() is not None
+        return whisper_cli is not None
     if spec.name == "linux":
         return shutil.which("pactl") is not None and shutil.which("parec") is not None
     if spec.name == "macos":
@@ -120,7 +123,7 @@ def _is_usable(spec: BackendSpec, hardware: HardwareInfo, dependency: bool) -> b
     return dependency
 
 
-def _runtime_reason(spec: BackendSpec, hardware: HardwareInfo) -> str:
+def _runtime_reason(spec: BackendSpec, hardware: HardwareInfo, whisper_cli: str | None) -> str:
     if spec.name == "mlx-whisper":
         if not hardware.apple_silicon:
             return "requires Apple Silicon"
@@ -128,7 +131,7 @@ def _runtime_reason(spec: BackendSpec, hardware: HardwareInfo) -> str:
             return "uv sync --extra mlx"
         return "mlx-whisper importable; default weights schsu/breeze-asr-25-mlx"
     if spec.name in {"vulkan", "whisper.cpp"}:
-        binary = whisper_cli_path()
+        binary = whisper_cli
         binding = module_available("pywhispercpp")
         vulkan = vulkan_loader_present()
         if binary and vulkan:

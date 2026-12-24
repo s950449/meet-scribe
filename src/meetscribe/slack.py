@@ -22,6 +22,7 @@ from typing import Any
 
 from meetscribe.errors import MeetscribeError
 from meetscribe.net import failure_reason, is_redirect, open_url
+from meetscribe.text import one_line
 
 SLACK_API = "https://slack.com/api"
 TARGET_PATTERN = re.compile(r"^[CGDUW][A-Z0-9]{6,}$")
@@ -60,8 +61,8 @@ def format_message(payload: Mapping[str, Any]) -> str:
     participants = payload.get("participants") or []
     if participants:
         lines.append("參與者：" + "、".join(_esc(item) for item in participants))
-    if summary.get("overview"):
-        lines += ["", _esc(summary["overview"])]
+    if overview := _overview(summary.get("overview")):
+        lines += ["", *overview]
     for heading, key in (("重點", "key_points"), ("決議", "decisions")):
         items = summary.get(key) or []
         if items:
@@ -88,7 +89,7 @@ def post_note(
     note = payload.get("note") or {}
     filename = str(note.get("filename") or "meeting.md")
     content = str(note.get("markdown") or "").encode("utf-8")
-    title = str(payload.get("title") or filename)
+    title = one_line(str(payload.get("title") or "")) or one_line(filename)
     text = format_message(payload)
     client = _Client(token, timeout)
     pending = list(targets)
@@ -195,5 +196,14 @@ class _Client:
             raise SlackError(f"{what} unreachable: {failure_reason(exc)}") from exc
 
 
+def _overview(value: object) -> list[str]:
+    """Quote every line of the overview, so none can pass for a heading or a list item."""
+
+    return [f"> {line}" for line in map(_esc, str(value or "").splitlines()) if line]
+
+
 def _esc(value: object) -> str:
-    return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    line = one_line(str(value or ""))
+    # Three backticks start a code block that runs on to the next three, over any headings.
+    line = re.sub("`(?=``)", "`\u200b", line)
+    return line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
