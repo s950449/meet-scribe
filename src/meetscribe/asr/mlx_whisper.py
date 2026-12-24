@@ -11,9 +11,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from meetscribe.asr.common import INITIAL_PROMPT, blank_language, build_segment
-from meetscribe.asr.models import resolve_mlx_repo
+from meetscribe.asr.models import existing_path, resolve_mlx_repo
 from meetscribe.errors import BackendNotInstalled
 from meetscribe.events import log_event
+from meetscribe.hub import fetch_snapshot
 from meetscribe.types import AsrCapabilities, ProgressEvent, TranscriptSegment, WordTimestamp
 
 
@@ -32,6 +33,7 @@ class MlxWhisperAsr:
         self.repo, self.model_warning = resolve_mlx_repo(model, fallback_model)
         self.language = language
         self._transcribe_fn = transcribe_fn
+        self._path: Path | None = None
 
     def capabilities(self) -> AsrCapabilities:
         return AsrCapabilities(streaming=False, word_timestamps=True, device="metal")
@@ -47,10 +49,23 @@ class MlxWhisperAsr:
         if self.model_warning and on_event is not None:
             on_event(log_event("asr", self.model_warning, model=self.repo))
         chosen = language if language is not None else blank_language(self.language)
-        runner = self._transcribe_fn or _load_transcribe()
+        source = self.repo
+        runner = self._transcribe_fn
+        if runner is None:
+            runner = _load_transcribe()
+            if self._path is None:
+                self._path = existing_path(self.repo) or fetch_snapshot(
+                    self.repo,
+                    ("config.json", "weights.safetensors", "weights.npz"),
+                    required=("config.json", "weights.*"),
+                    stage="asr",
+                    setting="[asr].model",
+                    on_event=on_event,
+                )
+            source = str(self._path)  # mlx-whisper would ask the Hub about a model id.
         result = runner(
             str(audio),
-            path_or_hf_repo=self.repo,
+            path_or_hf_repo=source,
             word_timestamps=True,
             language=chosen,
             initial_prompt=INITIAL_PROMPT,

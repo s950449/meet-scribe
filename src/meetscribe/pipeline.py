@@ -6,13 +6,16 @@ A Qt, GTK, or Electron shell should call these functions and pass its own
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -22,14 +25,22 @@ from meetscribe.audio.base import normalize_tracks
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.file_input import FileInput
 from meetscribe.audio.take import MANIFEST, ensure_unused, listed_tracks, new_recording_dir
-from meetscribe.checkpoint import Checkpoint, atomic_text, file_fingerprint, fingerprint
+from meetscribe.checkpoint import (
+    Checkpoint,
+    atomic_text,
+    file_fingerprint,
+    fingerprint,
+    make_private_dir,
+)
 from meetscribe.config import AppConfig, language_hint
 from meetscribe.diarization.base import DiarizationBackend
-from meetscribe.document import document_to_dict, load_document
-from meetscribe.errors import AudioError
+from meetscribe.diarization.pyannote import DEFAULT_MODEL, PyannoteDiarizer
+from meetscribe.document import document_to_dict, is_sidecar, load_document
+from meetscribe.errors import AudioError, MeetscribeError
 from meetscribe.events import log_event, stage_event
 from meetscribe.fidelity import change_reasons
 from meetscribe.hardware import HardwareInfo, detect_hardware, recommended_diarization
+from meetscribe.hub import model_version
 from meetscribe.llm.factory import build_polisher, build_summarizer
 from meetscribe.llm.polisher import IdentityPolisher
 from meetscribe.llm.summarizer import ExtractiveSummarizer
@@ -37,6 +48,7 @@ from meetscribe.merge import assign_speakers
 from meetscribe.net import display_url
 from meetscribe.registry import Registry, build_registry
 from meetscribe.render.markdown import render_markdown
+from meetscribe.text import load_json
 from meetscribe.types import (
     AttributedUtterance,
     AudioTrack,
@@ -51,6 +63,14 @@ from meetscribe.types import (
 if TYPE_CHECKING:
     from meetscribe.audio.live import LiveWorker
 
+MARKDOWN_SUFFIXES = (".md", ".markdown")
+# The meeting's time and the heading of a speaker turn, as in render/templates/meeting.md.j2.
+_NOTE_LINE = re.compile(
+    r"[-*+] \*\*時間\*\*：\d{4}-\d\d-\d\d \d\d:\d\d|### .*（\d+:\d\d:\d\d–\d+:\d\d:\d\d）"
+)
+NAME_BYTES = 255  # The usual limit for one file name.
+# Leaves room for the time in front and for endings such as .agent-<digest>.json.
+SLUG_BYTES = 180
 PENDING_SUMMARY = "（尚未摘要。執行 meetscribe summarize 以產生摘要。）"
 # Raise this when polishing accepts or stores replies differently, so that --resume polishes
 # and summarizes again instead of reusing the older result.
@@ -124,7 +144,10 @@ def record_audio(
     if output_dir is None:
         output_dir = new_recording_dir(Path("recording"))
     ensure_unused(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        make_private_dir(output_dir)
+    except OSError as exc:
+        raise AudioError(f"Cannot create the recording directory {output_dir}: {exc}") from exc
     worker: LiveWorker | None = None
     live_wait = 30.0
     try:
@@ -211,11 +234,24 @@ def run_meeting(
     reg = registry or build_registry()
     hw = hardware or detect_hardware()
     scratch = (work_dir or default_work_dir(config, mic, output)).expanduser()
+    captured = FileInput(mic=mic, system=system).record(scratch / "raw")
+    if resume and work_dir is None and output is not None:
+        earlier = _earlier_work_dir(output)
+        if earlier is not None and not os.path.isfile(scratch / "checkpoint.json"):
+            inputs = _inputs(captured.tracks)
+            asr_config = _asr_config(config, asr, reg, hw)
+            if _belongs_to(earlier, inputs, asr_config, _diar_key(config, inputs, diarizer)):
+                scratch = earlier
+    sources = {track.path.resolve() for track in captured.tracks}
+    meeting_title = title or _title_from_path(mic)
+    destination = _resolve_output(config, output, meeting_title, captured.started_at)
+    agent = config.llm.polish_mode == "agent"
+    # Before the work directory is touched and before hours of recognition.
+    _check_destination(destination, mic, sources, agent=agent)
     checkpoint = Checkpoint(scratch, resume=resume)
     normalized_files: list[Path] = []
     try:
         events.emit(log_event("checkpoint", f"Checkpoints: {scratch}", work_dir=str(scratch)))
-        captured = FileInput(mic=mic, system=system).record(scratch / "raw")
         events.emit(
             stage_event(
                 "capture",
@@ -224,31 +260,35 @@ def run_meeting(
                 tracks=len(captured.tracks),
             )
         )
-        source_paths = {track.path.resolve() for track in captured.tracks}
+        if keep_audio:
+            _audio_destination(scratch, destination)
         # A new directory each time: anything already in the work directory may be the user's.
         audio_dir = Path(tempfile.mkdtemp(prefix=".normalized-", dir=scratch))
         normalized_files = [audio_dir / f"{track.track_id}.wav" for track in captured.tracks]
         normalized = normalize_tracks(captured, audio_dir, on_event=events.emit)
-        inputs = [(track.track_id, file_fingerprint(track.path)) for track in captured.tracks]
-        asr_config = asdict(config.asr)
-        asr_config["resolved_backend"] = getattr(asr, "name", None) or reg.resolve_asr(
-            config.asr.backend, hw
-        )
+        used = {track.track_id for track in normalized.tracks}  # Without empty tracks.
+        inputs = _inputs([track for track in captured.tracks if track.track_id in used])
+        asr_config = _asr_config(config, asr, reg, hw)
+        asr_model = None if asr else _asr_model(config, asr_config["resolved_backend"])
         segments: list[TranscriptSegment] = []
         for track, source in zip(normalized.tracks, inputs, strict=True):
-            key = fingerprint((source, asr_config))
+            key = _asr_key(source, asr_config)
             segments.extend(
                 checkpoint.stage(
                     "asr:" + track.track_id,
                     key,
                     partial(_transcribe, config, [track], events, reg, hw, asr),
+                    model=asr_model,
                 )
             )
-        diar_key = fingerprint(
-            (inputs, config.diarization.backend, getattr(diarizer, "name", None))
-        )
+        diar_key = _diar_key(config, inputs, diarizer)
         turns = checkpoint.stage(
-            "diarize", diar_key, lambda: _diarize(config, normalized.tracks, events, reg, diarizer)
+            "diarize",
+            diar_key,
+            lambda: _diarize(config, normalized.tracks, events, reg, diarizer),
+            model=None if diarizer else _diarization_model(config),
+            # Before this was recorded, the model could not be chosen.
+            unrecorded_model=model_version(DEFAULT_MODEL),
         )
         events.emit(stage_event("merge", "start", message="Assigning speakers"))
         utterances = assign_speakers(segments, turns)
@@ -260,7 +300,6 @@ def run_meeting(
                 utterances=len(utterances),
             )
         )
-        meeting_title = title or _title_from_path(mic)
         document = MeetingDocument(
             title=meeting_title,
             started_at=captured.started_at,
@@ -268,15 +307,8 @@ def run_meeting(
             utterances=tuple(utterances),
             speaker_map=dict(config.speaker_map),
         )
-        destination = _resolve_output(config, output, document)
-        output_paths = {destination.resolve(), destination.with_suffix(".json").resolve()}
-        if source_paths & output_paths or any(
-            target.exists() and source.samefile(target)
-            for source in source_paths
-            for target in output_paths
-        ):
-            raise AudioError("Output would overwrite source audio. Choose another --output.")
-        _protect_manifest(destination, mic)
+        # Again: another program may have written there since.
+        _check_destination(destination, mic, sources, agent=agent)
         if config.llm.polish_mode in {"agent", "none"}:
             result = _write(document, destination, events)
             if config.llm.polish_mode == "agent":
@@ -311,6 +343,9 @@ def run_meeting(
             "polish",
             polish_key,
             lambda: _polish(config, utterances, events, polisher, do_polish, environ),
+            # If the LLM gave no usable text at all, --resume asks again. Without an LLM
+            # nothing is polished either, but then repeating the stage costs nothing.
+            keep=lambda items: not items or any(item.polished_text is not None for item in items),
         )
         document.utterances = tuple(polished)
         _write(document, destination, events)
@@ -355,12 +390,60 @@ def run_meeting(
 def default_work_dir(config: AppConfig, source: Path, output: Path | None) -> Path:
     """Choose a stable recovery directory without depending on file contents."""
     if output is not None:
-        target = Path(output).expanduser()
-        if not target.suffix:
-            target = target.with_suffix(".md")
+        target = _markdown_path(output)
         return target.with_name(target.name + ".work")
     key = fingerprint(str(source.expanduser().resolve()))[:12]
-    return config.output_dir.expanduser() / ".meetscribe-work" / f"{source.stem}-{key}"
+    stem = _shorten(source.stem, NAME_BYTES - len(key) - 1)
+    return config.output_dir.expanduser() / ".meetscribe-work" / f"{stem}-{key}"
+
+
+def _earlier_work_dir(output: Path) -> Path | None:
+    """Earlier versions did not add .md: ``-o weekly.txt`` kept its work in weekly.txt.work."""
+    path = output.expanduser()
+    if not path.suffix or path.suffix.lower() in MARKDOWN_SUFFIXES:
+        return None  # Those had today's name.
+    return path.with_name(path.name + ".work")
+
+
+def _belongs_to(
+    work_dir: Path, inputs: Sequence[tuple[str, str]], asr_config: dict[str, Any], diar_key: str
+) -> bool:
+    """Whether the checkpoint has results for this audio. Reads it without changing it.
+
+    The audio is known only as a part of the stage keys, together with the settings. A
+    checkpoint where both keys differ could not be used for anything anyway.
+    """
+    try:
+        entries = json.loads((work_dir / "checkpoint.json").read_text(encoding="utf-8"))["entries"]
+        keys = {name: entry["key"] for name, entry in entries.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    if keys.get("diarize") == diar_key:
+        return True
+    expected = {f"asr:{source[0]}": _asr_key(source, asr_config) for source in inputs}
+    saved = {name: key for name, key in keys.items() if name.startswith("asr:")}
+    return bool(saved) and saved.items() <= expected.items()
+
+
+def _inputs(tracks: Sequence[AudioTrack]) -> list[tuple[str, str]]:
+    return [(track.track_id, file_fingerprint(track.path)) for track in tracks]
+
+
+def _asr_config(
+    config: AppConfig, asr: AsrBackend | None, registry: Registry, hardware: HardwareInfo
+) -> dict[str, Any]:
+    name = getattr(asr, "name", None) or registry.resolve_asr(config.asr.backend, hardware)
+    return asdict(config.asr) | {"resolved_backend": name}
+
+
+def _asr_key(source: tuple[str, str], asr_config: dict[str, Any]) -> str:
+    return fingerprint((source, asr_config))
+
+
+def _diar_key(
+    config: AppConfig, inputs: Sequence[tuple[str, str]], diarizer: DiarizationBackend | None
+) -> str:
+    return fingerprint((inputs, config.diarization.backend, getattr(diarizer, "name", None)))
 
 
 def summarize_file(
@@ -377,9 +460,14 @@ def summarize_file(
     from meetscribe.agent import REVISION_NOTICE, with_notice
 
     events = sink or _Null()
-    destination = output or json_path.with_suffix(".md")
+    if output is not None:
+        destination = _markdown_path(output)
+    else:  # The note this sidecar belongs to, or a new .md.
+        notes = [json_path.with_suffix(suffix) for suffix in MARKDOWN_SUFFIXES]
+        destination = next((note for note in notes if _is_note(note)), notes[0])
     _protect_manifest(destination)
     document = load_document(json_path)
+    _check_destination(destination)
     speaker_map = dict(document.speaker_map)
     speaker_map.update(config.speaker_map)
     document.speaker_map = speaker_map
@@ -404,6 +492,28 @@ def summarize_file(
         document.summary = with_notice(document.summary)
     events.emit(stage_event("summarize", "done", message="Summary ready"))
     return _write(document, destination, events)
+
+
+def _asr_model(config: AppConfig, backend: str) -> str | None:
+    """Which weights a Hugging Face backend would load. None if that is not known here."""
+    from meetscribe.asr.faster_whisper import full_model_id, resolve_ct2_model
+    from meetscribe.asr.models import resolve_mlx_repo
+
+    names = (config.asr.model, config.asr.fallback_model)
+    try:
+        if backend == "faster-whisper":
+            return model_version(full_model_id(resolve_ct2_model(*names)[0]))
+        if backend == "mlx-whisper":
+            return model_version(resolve_mlx_repo(*names)[0])
+    except MeetscribeError:  # Loading it reports this, if it is needed at all.
+        pass
+    return None
+
+
+def _diarization_model(config: AppConfig) -> str | None:
+    if config.diarization.backend != "pyannote":
+        return None
+    return model_version(PyannoteDiarizer().model)
 
 
 def _transcribe(
@@ -588,12 +698,12 @@ def _active_model(chosen: object, config: AppConfig) -> str:
 
 
 def _write(document: MeetingDocument, markdown_path: Path, events: EventSink) -> MeetingResult:
-    markdown_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_text(markdown_path, render_markdown(document))
     json_path = markdown_path.with_suffix(".json")
+    # First the sidecar: a note without one would look like somebody else's file afterwards.
     atomic_text(
         json_path, json.dumps(document_to_dict(document), ensure_ascii=False, indent=2) + "\n"
     )
+    atomic_text(markdown_path, render_markdown(document))
     events.emit(
         stage_event(
             "write",
@@ -604,6 +714,104 @@ def _write(document: MeetingDocument, markdown_path: Path, events: EventSink) ->
         )
     )
     return MeetingResult(document=document, markdown_path=markdown_path, json_path=json_path)
+
+
+def check_output(output: Path) -> None:
+    """Raise AudioError if a note must not be written to ``output``, such as over other files."""
+    _check_destination(_markdown_path(output))
+
+
+def _check_destination(
+    markdown_path: Path,
+    source: Path | None = None,
+    audio: Collection[Path] = (),
+    *,
+    agent: bool = False,
+) -> None:
+    """Refuse to replace anything but an earlier note and its sidecar."""
+    json_path = markdown_path.with_suffix(".json")
+    outputs = (markdown_path, json_path)
+    _check_location(outputs)
+    if any(
+        track == target.resolve() or (target.exists() and track.samefile(target))
+        for track in audio
+        for target in outputs
+    ):
+        raise AudioError("Output would overwrite source audio. Choose another --output.")
+    _protect_manifest(markdown_path, source)
+    try:  # The longest name that is made from the note's name later.
+        os.lstat(markdown_path.with_name(f"{markdown_path.stem}.agent-{'0' * 16}.json"))
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            raise AudioError(f"The output name is too long: {markdown_path.name}") from exc
+    advice = "Choose another --output, or move that file away."
+    # x.agent.md would get the name of the agent handoff of x.md as its sidecar.
+    if os.path.lexists(json_path) and (not is_sidecar(json_path) or _is_handoff(json_path)):
+        raise AudioError(
+            f"Output would overwrite {json_path}, which is not a meetscribe transcript. {advice}"
+        )
+    if os.path.lexists(markdown_path):
+        empty = markdown_path.is_file() and markdown_path.stat().st_size == 0
+        if not empty and not json_path.exists():
+            raise AudioError(
+                f"Output would overwrite {markdown_path}, which has no meetscribe transcript "
+                f"({json_path.name}) beside it. {advice}"
+            )
+        # The sidecar may belong to a note with another suffix, such as x.markdown or an old x.txt.
+        if not empty and not _is_note(markdown_path):
+            raise AudioError(
+                f"Output would overwrite {markdown_path}, which does not look like a meetscribe "
+                "note: it has neither the line with the meeting's time nor a speaker heading "
+                f"with times. {advice}"
+            )
+    elif json_path.exists():
+        for suffix in MARKDOWN_SUFFIXES:
+            other = markdown_path.with_suffix(suffix)
+            if other.exists():
+                raise AudioError(f"Output would overwrite {json_path} of {other}. {advice}")
+    handoff = json_path.with_suffix(".agent.json")
+    if agent and os.path.lexists(handoff) and not _is_handoff(handoff):
+        raise AudioError(f"Output would overwrite {handoff}. {advice}")
+
+
+def _check_location(outputs: Sequence[Path]) -> None:
+    """Refuse a place where nothing can be written, which would show only after recognition."""
+    # os.path answers False where Path raises: below a directory without search permission.
+    for path in outputs:
+        if os.path.isdir(path):
+            raise AudioError(f"Cannot write {path}: it is a directory. Choose another --output.")
+    directory = outputs[0].absolute().parent
+    while not os.path.lexists(directory) and directory != directory.parent:
+        directory = directory.parent
+    if not os.path.isdir(directory):
+        problem = f"{directory} is not a directory"
+    elif not os.access(directory, os.W_OK | os.X_OK):
+        problem = f"no permission to write in {directory}"
+    else:
+        return
+    raise AudioError(f"Cannot write {outputs[0]}: {problem}. Choose another --output.")
+
+
+def _is_note(path: Path) -> bool:
+    """Whether the Markdown has a line that every version writes and few other files contain.
+
+    One is enough, so that a note stays ours after its owner has edited it.
+    """
+    if not os.path.isfile(path):
+        return False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return any(map(_NOTE_LINE.match, handle.read(1024 * 1024).splitlines()))
+    except OSError:
+        return False
+
+
+def _is_handoff(path: Path) -> bool:
+    try:
+        data = load_json(path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "source_revision" in data
 
 
 def _protect_manifest(markdown_path: Path, source: Path | None = None) -> None:
@@ -637,26 +845,41 @@ def _remove_normalized(files: Sequence[Path]) -> None:
             files[0].parent.rmdir()
 
 
-def _keep_audio(tracks: Sequence[AudioTrack], work_dir: Path, markdown_path: Path) -> None:
+def _audio_destination(work_dir: Path, markdown_path: Path) -> Path:
+    """The new directory for --keep-audio. Raises AudioError if it cannot be used."""
     dest = markdown_path.with_name(markdown_path.stem + ".audio")
     resolved_dest, scratch = dest.resolve(), work_dir.resolve()
     if dest.exists():
         raise AudioError(f"Audio output already exists: {dest}. Choose another --output.")
     if resolved_dest.is_relative_to(scratch) or scratch.is_relative_to(resolved_dest):
         raise AudioError("Audio output overlaps the work directory. Choose another --output.")
-    dest.mkdir()
+    return dest
+
+
+def _keep_audio(tracks: Sequence[AudioTrack], work_dir: Path, markdown_path: Path) -> None:
+    dest = _audio_destination(work_dir, markdown_path)
+    dest.mkdir(mode=0o700)
     for track in tracks:
         shutil.copy2(track.path, dest)
 
 
-def _resolve_output(config: AppConfig, output: Path | None, document: MeetingDocument) -> Path:
+def _resolve_output(
+    config: AppConfig, output: Path | None, title: str, started_at: datetime
+) -> Path:
     if output is not None:
-        path = Path(output).expanduser()
-        if path.suffix == "":
-            return path.with_suffix(".md")
+        return _markdown_path(output)
+    stamp = started_at.strftime("%Y%m%d-%H%M%S")
+    return config.output_dir.expanduser() / f"{stamp}-{_slug(title)}.md"
+
+
+def _markdown_path(output: Path) -> Path:
+    """Add .md to any other name, so that 2026.12.24 and x.json get files of their own."""
+    path = Path(output).expanduser()
+    if path.suffix.lower() in MARKDOWN_SUFFIXES:
         return path
-    stamp = document.started_at.strftime("%Y%m%d-%H%M%S")
-    return config.output_dir.expanduser() / f"{stamp}-{_slug(document.title)}.md"
+    if path.name in ("", ".."):
+        raise AudioError(f"--output needs a file name: {output}")
+    return path.with_name(path.name + ".md")
 
 
 def _title_from_path(path: Path) -> str:
@@ -667,7 +890,13 @@ def _title_from_path(path: Path) -> str:
 
 def _slug(title: str) -> str:
     slug = re.sub(r"[^\w\-]+", "-", title, flags=re.UNICODE).strip("-_")
-    return slug[:80] or "meeting"
+    return _shorten(slug[:80], SLUG_BYTES) or "meeting"
+
+
+def _shorten(name: str, limit: int) -> str:
+    """Cut by UTF-8 bytes, which is how most file systems count."""
+    raw = os.fsencode(name)
+    return name if len(raw) <= limit else raw[:limit].decode("utf-8", "ignore")
 
 
 class _Null:
@@ -676,4 +905,4 @@ class _Null:
 
 
 # Re-export for callers that catch the base error from a pipeline run.
-__all__ = ["MeetingResult", "record_audio", "run_meeting", "summarize_file"]
+__all__ = ["MeetingResult", "check_output", "record_audio", "run_meeting", "summarize_file"]

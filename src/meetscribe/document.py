@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from meetscribe.checkpoint import atomic_text
 from meetscribe.errors import MeetscribeError
 from meetscribe.text import load_json, replace_surrogates
 from meetscribe.timestamps import check_seconds
@@ -22,15 +23,27 @@ SCHEMA_VERSION = 1
 
 
 def dump_document(document: MeetingDocument, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = document_to_dict(document)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def is_sidecar(path: Path) -> bool:
+    """Whether meetscribe wrote this JSON file for a note."""
+    try:
+        data = load_json(path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("utterances"), list)
+        and isinstance(data.get("started_at"), str)
+    )
 
 
 def load_document(path: Path) -> MeetingDocument:
-    if not path.is_file():
-        raise MeetscribeError(f"Meeting JSON not found: {path}")
     try:
+        if not path.is_file():
+            raise MeetscribeError(f"Meeting JSON not found: {path}")
         data = load_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise MeetscribeError(f"Meeting JSON is invalid: {path}: {exc}") from exc

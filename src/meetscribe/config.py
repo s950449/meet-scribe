@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import tomllib
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from meetscribe.errors import ConfigError
+from meetscribe.net import display_url, is_loopback
 
 DEFAULT_ASR_MODEL = "MediaTek-Research/Breeze-ASR-25"
 DEFAULT_FALLBACK_MODEL = "openai/whisper-large-v3-turbo"
@@ -30,7 +32,16 @@ DEFAULT_LLM_MODEL = LLAMA_SERVER_MODEL
 DEFAULT_LLM_FALLBACK_MODEL = LLAMA_SERVER_FALLBACK
 # Sent only when OPENAI_API_KEY is unset. llama-server does not check it.
 DUMMY_API_KEY = "llama-server"
-SECRET_KEYS = frozenset({"api_key", "hf_token", "token", "openai_api_key"})
+_SECRET_NAME = re.compile(
+    r"token|secret|passw|passphrase|credential|authorization|bearer|(key|pwd)$"
+)
+_SECRET_WORDS = frozenset({"auth", "oauth", "pass", "pwd", "pat"})  # "path" is not one.
+# max_tokens, max_completion_tokens, context_tokens: a length, not a secret.
+_TOKEN_COUNT = re.compile(r"(max|min|num|n|context|reserve|input|output|completion)\w*tokens?")
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Tokens that would pass for a name. Slack's contain hyphens.
+_TOKEN_VALUE = re.compile(r"(hf|sk|pk|gh[a-z]|github_pat)_\w{16,}")
 
 
 @dataclass
@@ -201,6 +212,8 @@ class AppConfig:
     output_dir: Path = field(default_factory=Path.cwd)
     # File named by --config or MEETSCRIBE_CONFIG, for hints that repeat the command.
     config_path: Path | None = None
+    # Problems in the settings that do not stop a run. The caller shows them.
+    warnings: tuple[str, ...] = ()
 
     def api_key(self, environ: Mapping[str, str] | None = None) -> str | None:
         env = os.environ if environ is None else environ
@@ -271,16 +284,24 @@ def load_config(
 ) -> AppConfig:
     env = os.environ if environ is None else environ
     config = AppConfig()
+    unknown: list[str] = []
     file_path, required = locate_config_file(path, environ=env, home=home)
     if file_path is not None and file_path.is_file():
-        config = _merge_toml(config, _read_toml(file_path))
+        data = _read_toml(file_path)
+        unknown = _unknown_settings(data)
+        config = _merge_toml(config, data)
     elif file_path is not None and required:
         raise ConfigError(f"Config file not found: {file_path}")
 
     config = _apply_env(config, env)
     if overrides:
         config = apply_overrides(config, overrides)
-    return replace(config, config_path=file_path if required else None)
+    warnings = [f"Ignored unknown setting {name} in {file_path}" for name in unknown]
+    return replace(
+        config,
+        config_path=file_path if required else None,
+        warnings=(*warnings, *_plain_http(config)),
+    )
 
 
 def apply_overrides(config: AppConfig, overrides: Mapping[str, object]) -> AppConfig:
@@ -428,7 +449,6 @@ def _read_toml(path: Path) -> dict[str, object]:
 
 
 def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
-    _reject_secrets(data)
     asr = config.asr
     diar = config.diarization
     llm = config.llm
@@ -464,7 +484,7 @@ def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
     if "backend" in diar_table:
         diar = replace(diar, backend=str(diar_table["backend"]))
     if "hf_token_env" in diar_table:
-        diar = replace(diar, hf_token_env=str(diar_table["hf_token_env"]))
+        diar = replace(diar, hf_token_env=_env_name(diar_table, "diarization", "hf_token_env"))
 
     llm_table = _table(data.get("llm"), "llm")
     if "provider" in llm_table:
@@ -478,7 +498,7 @@ def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
     if "base_url" in llm_table:
         llm = replace(llm, base_url=str(llm_table["base_url"]), base_url_explicit=True)
     if "api_key_env" in llm_table:
-        llm = replace(llm, api_key_env=str(llm_table["api_key_env"]))
+        llm = replace(llm, api_key_env=_env_name(llm_table, "llm", "api_key_env"))
     if "model" in llm_table:
         llm = replace(llm, model=str(llm_table["model"]), model_explicit=True)
     if "fallback_model" in llm_table:
@@ -546,7 +566,7 @@ def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
             raise ConfigError("[publish].auto must be a boolean")
         publish = replace(publish, auto=auto)
     if "token_env" in publish_table:
-        publish = replace(publish, token_env=str(publish_table["token_env"]))
+        publish = replace(publish, token_env=_env_name(publish_table, "publish", "token_env"))
     if "timeout" in publish_table:
         publish = replace(publish, timeout=_as_float(publish_table["timeout"], "timeout"))
     if "kind" in publish_table:
@@ -560,7 +580,9 @@ def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
             raise ConfigError("[publish].slack_targets must be a list of strings")
         publish = replace(publish, slack_targets=tuple(targets))
     if "slack_token_env" in publish_table:
-        publish = replace(publish, slack_token_env=str(publish_table["slack_token_env"]))
+        publish = replace(
+            publish, slack_token_env=_env_name(publish_table, "publish", "slack_token_env")
+        )
 
     speakers = _table(data.get("speakers"), "speakers")
     for key, value in speakers.items():
@@ -657,13 +679,19 @@ def _apply_provider(
 def _as_int(value: object, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ConfigError(f"{field_name} must be a number")
-    return int(value)
+    try:
+        return int(value)
+    except (ValueError, OverflowError):  # Their text shows the value, which may be a secret.
+        raise ConfigError(f"{field_name} must be a whole number") from None
 
 
 def _as_float(value: object, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ConfigError(f"{field_name} must be a number")
-    return float(value)
+    try:
+        return float(value)
+    except (ValueError, OverflowError):
+        raise ConfigError(f"{field_name} must be a number") from None
 
 
 def _merge_profile_table(
@@ -688,20 +716,118 @@ def _table(value: object, section: str) -> Mapping[str, object]:
     return value
 
 
-def _reject_secrets(data: Mapping[str, object]) -> None:
-    for section_name in ("llm", "diarization", "asr", "capture", "publish"):
-        section = data.get(section_name)
-        if not isinstance(section, Mapping):
-            continue
-        leaked = SECRET_KEYS.intersection(section)
-        if leaked:
-            keys = ", ".join(sorted(leaked))
-            raise ConfigError(
-                f"Do not put {keys} in config.toml. "
-                "Set OPENAI_API_KEY or HF_TOKEN in the environment."
-            )
-    if SECRET_KEYS.intersection(data):
-        raise ConfigError("Do not put secrets in config.toml. Set them in the environment.")
+def _env_name(table: Mapping[str, object], section: str, key: str) -> str:
+    """The value may be the secret itself, pasted by mistake, so the error leaves it out."""
+
+    value = table[key]
+    if value == "":
+        return ""
+    if (
+        not isinstance(value, str)
+        or not _ENV_NAME.fullmatch(value)
+        or _TOKEN_VALUE.fullmatch(value)
+    ):
+        raise ConfigError(
+            f"[{section}].{key} must be the name of an environment variable, not the secret "
+            "itself. If you put a real secret there, remove it from the file."
+        )
+    return value
+
+
+def _names(settings: type, *internal: str) -> frozenset[str]:
+    return frozenset(item.name for item in fields(settings)) - set(internal)
+
+
+_KNOWN_KEYS = {
+    "asr": _names(AsrSettings),
+    "diarization": _names(DiarizationSettings),
+    "llm": _names(LlmSettings, "base_url_explicit", "model_locked", "model_explicit"),
+    "capture": _names(CaptureSettings),
+    "publish": _names(PublishSettings),
+}
+_PROFILE_KEYS = _names(SamplingProfile)
+
+
+def _unknown_settings(data: Mapping[str, object]) -> list[str]:
+    """Name the settings that do not exist. Raises ConfigError for those that hold a secret."""
+
+    unknown: dict[str, object] = {}
+    tables: dict[str, object] = {}  # Under settings that take a single value.
+
+    def check(section: str, table: object, known: Collection[str] | None) -> None:
+        if not isinstance(table, Mapping):  # _table or _merge_profile_table refuses it later.
+            return
+        for key, value in table.items():
+            place = f"[{section}].{key}" if section else str(key)
+            if known is not None and key not in known:
+                unknown[place] = value
+            elif _holds_table(value):
+                tables[place] = value
+
+    top = {key: value for key, value in data.items() if key not in (*_KNOWN_KEYS, "speakers")}
+    check("", top, ("output_dir",))
+    check("speakers", data.get("speakers"), None)  # Any name can be a speaker's.
+    for section, known in _KNOWN_KEYS.items():
+        table = data.get(section)
+        if section == "llm" and isinstance(table, Mapping):
+            profiles = table.get("profiles")
+            table = {key: value for key, value in table.items() if key != "profiles"}
+            for name, profile in profiles.items() if isinstance(profiles, Mapping) else ():
+                check(f"llm.profiles.{name}", profile, _PROFILE_KEYS)
+        check(section, table, known)
+    secrets = [
+        place for key, value in (unknown | tables).items() for place in _secret_places(key, value)
+    ]
+    if secrets:
+        raise ConfigError(
+            f"Do not put secrets in config.toml: {', '.join(secrets)}. Set them in the "
+            "environment, for example as OPENAI_API_KEY, HF_TOKEN, or SLACK_BOT_TOKEN."
+        )
+    if tables:
+        raise ConfigError(f"A table is not allowed here: {', '.join(tables)}")
+    return list(unknown)
+
+
+def _holds_table(value: object) -> bool:
+    return isinstance(value, Mapping) or (
+        isinstance(value, list) and any(isinstance(item, Mapping) for item in value)
+    )
+
+
+def _is_secret_name(name: str) -> bool:
+    words = re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).lower())
+    key = "".join(words)
+    if key.endswith("env") or _TOKEN_COUNT.fullmatch(key):
+        return False
+    return bool(_SECRET_NAME.search(key)) or not _SECRET_WORDS.isdisjoint(words)
+
+
+def _secret_places(place: str, value: object, inside: bool = False) -> Iterator[str]:
+    """Settings whose own name, or the table around them, sounds like a secret."""
+
+    secret = inside or _is_secret_name(place.rpartition(".")[2])
+    if isinstance(value, Mapping):
+        for name, item in value.items():
+            yield from _secret_places(f"{place}.{name}", item, secret)
+    elif isinstance(value, list) and _holds_table(value):
+        for item in value:
+            yield from _secret_places(place, item, secret)
+    elif secret and not isinstance(value, int | float):  # max_tokens = 4096 is only a typo.
+        yield place
+
+
+def _plain_http(config: AppConfig) -> list[str]:
+    """Warn about servers that get transcripts or audio over an unencrypted connection."""
+
+    urls = {"[asr].server_url": config.asr.server_url, "[llm].base_url": config.llm.base_url}
+    if config.publish.kind == "webhook":
+        urls["[publish].url"] = config.publish.url
+    return [
+        f"{name} sends meeting content to {display_url(url)} without encryption. "
+        "Use https unless the network itself is encrypted, as with WireGuard."
+        for name, url in urls.items()
+        if url.strip().lower().startswith("http://") and not is_loopback(url.strip())
+    ]
 
 
 def _polish_mode(value: object) -> str:

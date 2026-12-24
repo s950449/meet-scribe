@@ -469,3 +469,38 @@ def test_worker_ignores_modules_in_the_current_directory(tmp_path, monkeypatch, 
         assert not (tmp_path / "planted").exists()
     finally:
         jobs.close()
+
+
+@posix_only
+def test_job_files_are_private_and_an_existing_root_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr("meetscribe.mcp_server._spawn", lambda *args: None)
+    mic, _ = _two_tracks(tmp_path)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    previous = os.umask(0o022)
+    try:
+        for root in (shared, tmp_path / "new" / "jobs"):
+            TranscriptionJobs(root).start(str(mic))
+    finally:
+        os.umask(previous)
+    modes = {path: path.stat().st_mode & 0o777 for path in tmp_path.rglob("*")}
+    assert modes[shared] == 0o755
+    assert modes[tmp_path / "new"] == modes[tmp_path / "new" / "jobs"] == 0o700
+    logs = [path for path in modes if path.name == "worker.log"]
+    assert len(logs) == 2
+    assert all(modes[log] == 0o600 and modes[log.parent] == 0o700 for log in logs)
+
+
+@posix_only
+def test_completed_job_reports_warnings(tmp_path):
+    process = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+    warning = {"status": "warning", "message": "system.wav holds no audio."}
+    lines = ["not JSON", "[]", json.dumps({"status": "done", "message": "x"}), json.dumps(warning)]
+    (tmp_path / "worker.log").write_text("\n".join(lines), encoding="utf-8")
+    jobs = TranscriptionJobs(tmp_path)
+    jobs.jobs["done"] = Job(process, tmp_path)
+    _wait_until(lambda: jobs.status("done")["status"] != "running")
+    assert jobs.status("done")["warnings"] == ["system.wav holds no audio."]
+    (tmp_path / "worker.log").write_text(lines[2], encoding="utf-8")
+    assert "warnings" not in jobs.status("done")

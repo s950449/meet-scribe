@@ -42,9 +42,34 @@ def file_fingerprint(path: Path) -> str:
     return digest.hexdigest()
 
 
+def private_opener(path: str, flags: int) -> int:
+    """For ``open``: only the owner can read a file that this creates."""
+    return os.open(path, flags, 0o600)
+
+
+def make_private_dir(directory: Path) -> None:
+    """Create the directory and its missing parents for the owner only.
+
+    Directories that exist keep their permissions.
+    """
+    missing = []
+    while not directory.is_dir():
+        missing.append(directory)
+        if directory.parent == directory:
+            break
+        directory = directory.parent
+    for item in reversed(missing):
+        try:
+            item.mkdir(mode=0o700)
+        except FileExistsError:  # Another process was faster, unless it is a file.
+            if not item.is_dir():
+                raise
+
+
 def atomic_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
+    make_private_dir(path.parent)
+    # Part of the name only: the random suffix must fit into the file name limit too.
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name[:40], dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
@@ -110,8 +135,11 @@ class Checkpoint:
     def __init__(self, directory: Path, *, resume: bool) -> None:
         self.path = directory / "checkpoint.json"
         self.entries: dict[str, Any] = {}
-        directory.mkdir(parents=True, exist_ok=True)
-        self._lock = (directory / ".lock").open("a+b")
+        try:
+            make_private_dir(directory)
+            self._lock = open(directory / ".lock", "a+b", opener=private_opener)  # noqa: SIM115
+        except OSError as exc:
+            raise MeetscribeError(f"Cannot use the work directory {directory}: {exc}") from exc
         try:
             lock_exclusive(self._lock)
         except BlockingIOError as exc:
@@ -149,12 +177,38 @@ class Checkpoint:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise MeetscribeError(f"Invalid checkpoint {self.path}: {exc}") from exc
 
-    def stage(self, name: str, key: str, compute: Callable[[], T]) -> T:
+    def stage(
+        self,
+        name: str,
+        key: str,
+        compute: Callable[[], T],
+        *,
+        keep: Callable[[T], bool] | None = None,
+        model: str | None = None,
+        unrecorded_model: str | None = None,
+    ) -> T:
+        """Return the saved result, or compute and save it.
+
+        A result that ``keep`` refuses is neither saved nor reused, and neither is one of
+        another ``model``. That is not part of the key, so that entries of older versions,
+        which did not record it, stay valid. ``unrecorded_model`` says which one they used.
+        """
         entry = self.entries.get(name)
         if entry is not None and entry["key"] == key:
-            return _decode(entry["value"])
+            saved: T = _decode(entry["value"])
+            # Before results were checked, an error reply could be saved as an empty transcript.
+            doubtful = name.startswith("asr:") and not saved and not entry.get("checked")
+            used = entry.get("model") or unrecorded_model
+            other_model = model is not None and used is not None and used != model
+            if not doubtful and not other_model and (keep is None or keep(saved)):
+                return saved
         value = compute()
-        self.entries[name] = {"key": key, "value": _encode(value)}
+        if keep is None or keep(value):
+            self.entries[name] = {"key": key, "value": _encode(value), "checked": True}
+            if model is not None:
+                self.entries[name]["model"] = model
+        else:
+            self.entries.pop(name, None)
         self._save()
         return value
 

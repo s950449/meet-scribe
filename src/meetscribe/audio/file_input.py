@@ -53,7 +53,10 @@ class FileInput:
         control: RecordingControl | None = None,
     ) -> CaptureResult:
         del output_dir, duration_s, on_event, on_chunk, control
-        pairs = self._tracks()
+        try:
+            pairs = self._tracks()
+        except OSError as exc:  # A parent directory without search permission.
+            raise AudioError(f"Cannot open {exc.filename}: {exc.strerror}") from exc
         started = self.started_at or _mtime_or_now(pairs[0][1])
         tracks: list[AudioTrack] = []
         for track_id, path in pairs:

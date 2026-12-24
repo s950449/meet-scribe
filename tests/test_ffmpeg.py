@@ -21,8 +21,10 @@ def test_fallback_decodes_unicode_path_and_cleans_temp(tmp_path, monkeypatch):
 
     def run(args, **kwargs):
         assert args[args.index("-i") + 1] == str(source.resolve())
-        assert args[args.index("-protocol_whitelist") + 1] == "file,pipe"
+        assert args[args.index("-protocol_whitelist") + 1] == "file"
         assert args.index("-protocol_whitelist") < args.index("-i")
+        assert args.index("-format_whitelist") < args.index("-i")
+        assert kwargs["timeout"] >= 600
         assert kwargs.get("shell", False) is False
         output = Path(args[-1])
         outputs.append(output)

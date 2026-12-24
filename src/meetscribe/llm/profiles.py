@@ -252,10 +252,16 @@ def _profile_float(raw: Mapping[str, object], key: str, default: float) -> float
 def _profile_int(raw: Mapping[str, object], key: str, default: int) -> int:
     if key not in raw:
         return default
-    return int(_profile_number(raw[key], key))
+    try:
+        return int(_profile_number(raw[key], key))
+    except (ValueError, OverflowError):  # nan or inf
+        raise ConfigError(f"[llm.profiles] {key} must be a whole number") from None
 
 
 def _profile_number(value: object, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ConfigError(f"[llm.profiles] {key} must be a number")
-    return float(value)
+    try:
+        return float(value)
+    except (ValueError, OverflowError):  # Its text shows the value, which may be a secret.
+        raise ConfigError(f"[llm.profiles] {key} must be a number") from None

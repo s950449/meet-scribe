@@ -10,8 +10,6 @@ The microphone stays in-process through sounddevice.
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +21,7 @@ from meetscribe.audio.portaudio import SoundDeviceStream
 from meetscribe.audio.record import run_synced_recording
 from meetscribe.audio.sync import ChunkCallback, SyncedWavSession
 from meetscribe.errors import AudioError
+from meetscribe.programs import find_system_audio
 from meetscribe.types import CaptureCapabilities, CaptureResult, ProgressEvent
 
 SYSTEM_DEVICE = AudioDevice(id="screencapturekit", name="ScreenCaptureKit", kind="monitor")
@@ -111,22 +110,7 @@ class MacOSCapture:
         )
 
     def _helper_path(self) -> str:
-        configured = (
-            self.helper.strip()
-            or os.environ.get(
-                "MEETSCRIBE_SYSTEM_AUDIO_BIN",
-                "",
-            ).strip()
-        )
-        if configured:
-            helper = Path(configured).expanduser()
-            if not helper.is_file():
-                raise AudioError(
-                    f"MEETSCRIBE_SYSTEM_AUDIO_BIN is not a file: {configured}. "
-                    "Correct it, or unset it to use meetscribe-system-audio from PATH."
-                )
-            return str(helper)
-        found = shutil.which("meetscribe-system-audio")
+        found = find_system_audio(self.helper)
         if found:
             return found
         raise AudioError(

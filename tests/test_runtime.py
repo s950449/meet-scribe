@@ -1,14 +1,17 @@
 import json
+import platform
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
+from typer.testing import CliRunner
 
 from meetscribe.asr.mlx_whisper import MlxWhisperAsr
 from meetscribe.asr.models import (
     BREEZE,
     TURBO,
+    default_model_dir,
     resolve_ggml_file,
     resolve_mlx_repo,
     resolve_openvino_dir,
@@ -23,12 +26,16 @@ from meetscribe.audio.devices import (
 )
 from meetscribe.audio.linux import LinuxCapture
 from meetscribe.audio.live import make_live_callback
+from meetscribe.audio.macos import MacOSCapture
 from meetscribe.audio.sync import SyncedWavSession
+from meetscribe.cli import app
+from meetscribe.config import AppConfig, AsrSettings
 from meetscribe.diarization.pyannote import PyannoteDiarizer
-from meetscribe.errors import AudioError, BackendNotInstalled, ModelMissing
+from meetscribe.errors import AudioError, BackendNotInstalled, MeetscribeError, ModelMissing
 from meetscribe.events import stage_event
 from meetscribe.hardware import HardwareInfo
 from meetscribe.probe import describe_backend
+from meetscribe.programs import find_whisper_cli
 from meetscribe.registry import build_registry
 from meetscribe.types import AudioTrack, ProgressEvent, TranscriptSegment
 
@@ -357,3 +364,46 @@ def test_usability_on_linux_cpu() -> None:
     assert by_name["track"].usable is True
     assert by_name["sherpa-onnx"].usable is False
     assert by_name["faster-whisper"].implemented is True
+
+
+def test_unknown_home_in_a_path_setting_is_a_normal_error(tmp_path: Path, monkeypatch) -> None:
+    value = "~no-such-user-here/x"
+    error = "Path not found: ~no-such-user-here/x .*Correct .*"
+    for name in ("MODEL_DIR", "WHISPER_CPP", "SYSTEM_AUDIO_BIN"):
+        monkeypatch.setenv(f"MEETSCRIBE_{name}", value)
+    with pytest.raises(MeetscribeError, match=error + "MEETSCRIBE_MODEL_DIR"):
+        default_model_dir()
+    config = AppConfig(asr=AsrSettings(model_dir=value))
+    with pytest.raises(MeetscribeError, match=error + r"\[asr\]\.model_dir"):
+        build_registry().create("asr", "openvino", config)
+    with pytest.raises(MeetscribeError, match=error + "MEETSCRIBE_WHISPER_CPP"):
+        find_whisper_cli()
+    with pytest.raises(MeetscribeError, match=error + "MEETSCRIBE_SYSTEM_AUDIO_BIN"):
+        MacOSCapture(mic_opener=lambda *args: pytest.fail("opened")).record(tmp_path / "take")
+    # `backends` lists it as a problem of that backend only.
+    result = CliRunner().invoke(app, ["-c", str(_empty(tmp_path)), "--json-events", "backends"])
+    assert result.exit_code == 0
+    listed = {item["name"]: item for item in json.loads(result.stdout)["backends"]}
+    if platform.system() != "Darwin":
+        assert listed["vulkan"]["usable"] is False
+        assert "Path not found: ~no-such-user-here/x" in listed["vulkan"]["reason"]
+
+
+def _empty(directory: Path) -> Path:
+    path = directory / "config.toml"
+    path.write_text("")
+    return path
+
+
+def test_openvino_path_without_a_model_does_not_become_another_model(tmp_path: Path) -> None:
+    turbo = tmp_path / "whisper-large-v3-turbo-ov"
+    turbo.mkdir()
+    (turbo / "generation_config.json").write_text("{}", encoding="utf-8")
+    own = tmp_path / "own"
+    own.mkdir()
+    with pytest.raises(ModelMissing, match="own is not an OpenVINO model directory"):
+        resolve_openvino_dir(str(own), TURBO, tmp_path)
+    (own / "openvino_encoder_model.xml").write_text("")
+    assert resolve_openvino_dir(str(own), TURBO, tmp_path) == (own.resolve(), None)
+    default, warning = resolve_openvino_dir(BREEZE, TURBO, tmp_path)
+    assert default == turbo and warning is not None

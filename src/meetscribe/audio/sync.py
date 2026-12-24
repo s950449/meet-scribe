@@ -21,7 +21,7 @@ import numpy as np
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.io import resample_linear
 from meetscribe.audio.take import MANIFEST
-from meetscribe.checkpoint import atomic_text
+from meetscribe.checkpoint import atomic_text, make_private_dir, private_opener
 from meetscribe.errors import AudioError
 from meetscribe.events import stage_event
 from meetscribe.types import AudioTrack, CaptureResult, ProgressEvent
@@ -299,10 +299,11 @@ class SyncedWavSession:
     def _write_locked(self, track_id: str, samples: np.ndarray) -> None:
         handle = self._handles.get(track_id)
         if handle is None:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
+            make_private_dir(self.output_dir)
             path = self.output_dir / f"{track_id}.wav"
             try:
-                path.open("xb").close()  # wave.open would truncate an earlier take.
+                # wave.open would truncate an earlier take.
+                open(path, "xb", opener=private_opener).close()
             except FileExistsError as exc:
                 raise AudioError(f"Refusing to overwrite {path}") from exc
             # Kept open until finish(); a context manager would close it immediately.

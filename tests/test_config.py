@@ -1,16 +1,25 @@
+import json
 import platform
+import re
+import textwrap
+import traceback
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from meetscribe.cli import app
 from meetscribe.config import (
+    AppConfig,
+    PublishSettings,
     apply_overrides,
     llm_provider_for,
     load_config,
     parse_speaker_map,
     provider_defaults,
 )
-from meetscribe.errors import ConfigError
+from meetscribe.errors import ConfigError, MeetscribeError
+from meetscribe.publish import check_publish_config
 
 
 def test_missing_default_file_uses_builtin_defaults(tmp_path: Path) -> None:
@@ -228,3 +237,160 @@ def test_llm_timeout_defaults_long_and_reads_toml(tmp_path) -> None:
     path = tmp_path / "config.toml"
     path.write_text("[llm]\ntimeout = 90\n", encoding="utf-8")
     assert load_config(path, environ={}).llm.timeout == 90.0
+
+
+@pytest.mark.parametrize(
+    ("text", "place"),
+    [
+        ('[publish]\nslack_token = "SECRET-1"', "[publish].slack_token"),
+        ('slack-token = "SECRET-1"', "slack-token"),
+        ('[slack]\nbot = {accessToken = "SECRET-1"}', "slack.bot.accessToken"),
+        ('[secrets]\nslack = "SECRET-1"', "secrets.slack"),
+        ('[llm]\napiKey = "SECRET-1"', "[llm].apiKey"),
+        ('[llm.profiles.x]\npassword = "SECRET-1"', "[llm.profiles.x].password"),
+        ('[publish]\nheaders = [{Authorization = "SECRET-1"}]', "[publish].headers"),
+        ('[asr]\ntokens = ["SECRET-1"]', "[asr].tokens"),
+        ('[llm]\nkey = "SECRET-1"', "[llm].key"),
+        ('[llm]\naccessKey = "SECRET-1"', "[llm].accessKey"),
+        ('[publish]\nauth = "SECRET-1"', "[publish].auth"),
+        ('[publish]\nbasicAuth = "SECRET-1"', "[publish].basicAuth"),
+        ('smtp_pass = "SECRET-1"', "smtp_pass"),
+        ('[llm]\npwd = "SECRET-1"', "[llm].pwd"),
+        ('github_pat = "SECRET-1"', "github_pat"),
+        ('[asr.model]\napi_key = "SECRET-1"', "[asr].model.api_key"),
+        ('[publish]\nslack_targets = [{token = "SECRET-1"}]', "[publish].slack_targets"),
+        ('[output_dir]\ntoken = "SECRET-1"', "output_dir.token"),
+        ('[speakers.Me]\npassword = "SECRET-1"', "[speakers].Me.password"),
+        ('[llm.profiles.x.top_p]\nsecret = "SECRET-1"', "[llm.profiles.x].top_p.secret"),
+    ],
+)
+def test_secret_under_any_name_is_rejected_without_its_value(tmp_path, text, place) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="environment") as caught:
+        load_config(path, environ={})
+    assert place in str(caught.value)
+    assert "SECRET-1" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "llm.timeout",
+        "llm.top_k",
+        "llm.context_tokens",
+        "llm.profiles.x.top_p",
+        "llm.profiles.x.top_k",
+        "capture.sample_rate",
+        "capture.chunk_seconds",
+        "publish.timeout",
+    ],
+)
+def test_badly_typed_number_is_not_shown(tmp_path: Path, place: str) -> None:
+    section, _, key = place.rpartition(".")
+    path = tmp_path / "config.toml"
+    for value in ('"S3CR"', '["S3CR"]', '{x = "S3CR"}'):
+        path.write_text(f"[{section}]\n{key} = {value}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match=key) as caught:
+            load_config(path, environ={})
+        shown = "".join(traceback.format_exception(caught.value))
+        assert "S3CR" not in shown
+    if key in ("top_k", "sample_rate", "context_tokens"):
+        path.write_text(f"[{section}]\n{key} = inf\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match=key):
+            load_config(path, environ={})
+
+
+def test_names_that_only_resemble_a_secret_are_typos(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    names = ["max_tokens", "max_completion_tokens", "path", "author", "passes", "pattern"]
+    for value in ('"4096"', "[1, 2]", "4096"):
+        path.write_text("[llm]\n" + "".join(f"{n} = {value}\n" for n in names), encoding="utf-8")
+        assert len(load_config(path, environ={}).warnings) == len(names)
+
+
+def test_unknown_settings_are_reported_and_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'colour = "red-value"\n[asr]\nmodle = "x"\n[llm]\nmax_tokens = 5\nmodel_locked = true\n'
+        '[publish]\nmy_token_env = "NAME"\n[llm.profiles.a]\ntopp = 1\n'
+        '[speakers]\ntoken = "小林"\n',
+        encoding="utf-8",
+    )
+    config = load_config(path, environ={})
+    text = "\n".join(config.warnings)
+    names = ["colour", "[asr].modle", "[llm].max_tokens", "[llm].model_locked"]
+    names += ["[publish].my_token_env", "[llm.profiles.a].topp"]
+    assert len(config.warnings) == len(names)
+    assert all(f"unknown setting {name} in {path}" in text for name in names)
+    assert "red-value" not in text
+    assert config.speaker_map == {"token": "小林"}
+    assert config.llm.model_locked is False
+
+
+def test_documented_config_has_no_warnings(tmp_path: Path) -> None:
+    root = Path(__file__).parent.parent
+    assert load_config(root / "examples" / "config.example.toml", environ={}).warnings == ()
+    blocks = []
+    for document in ("README.md", "docs/local-setup.md"):
+        text = (root / document).read_text(encoding="utf-8")
+        blocks += re.findall(r"^ *```toml\n(.*?)```", text, re.DOTALL | re.MULTILINE)
+    assert len(blocks) >= 3
+    for block in blocks:
+        path = tmp_path / "config.toml"
+        path.write_text(textwrap.dedent(block), encoding="utf-8")
+        assert load_config(path, environ={}).warnings == ()
+
+
+def test_plain_http_to_another_host_is_a_warning(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[publish]\nurl = "http://192.0.2.1:5678/webhook/path-secret"\n'
+        '[asr]\nserver_url = "http://127.1:8080/v1"\n[llm]\nbase_url = "https://llm.example/v1"\n',
+        encoding="utf-8",
+    )
+    config = load_config(path, environ={})
+    (warning,) = config.warnings
+    assert "[publish].url" in warning and "http://192.0.2.1:5678" in warning
+    assert "WireGuard" in warning and "path-secret" not in warning
+    assert config.publish.url == "http://192.0.2.1:5678/webhook/path-secret"
+    other = load_config(path, environ={}, overrides={"llm_base_url": "HTTP://llm.example/v1"})
+    assert len(other.warnings) == 2
+
+
+def test_command_shows_a_warning_once_and_keeps_stdout_clean(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[publish]\nurl = "http://192.0.2.1:5678/webhook/x"\n', encoding="utf-8")
+    result = CliRunner().invoke(app, ["-c", str(path), "--json-events", "backends"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["llm"]
+    assert result.stderr.count("Warning: [publish].url") == 1
+
+
+@pytest.mark.parametrize(
+    "place",
+    ["llm.api_key_env", "diarization.hf_token_env", "publish.token_env", "publish.slack_token_env"],
+)
+def test_secret_in_place_of_a_variable_name_is_not_shown(tmp_path: Path, place: str) -> None:
+    section, key = place.split(".")
+    path = tmp_path / "config.toml"
+    secrets = ["xoxb-1-2-fake", "sk-proj-fake", "hf_" + "a1B2" * 8, "ghp_" + "a1B2" * 8, "a b"]
+    for value in [f'"{secret}"' for secret in secrets] + ["12345"]:
+        path.write_text(f"[{section}]\n{key} = {value}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match="name of an environment variable") as caught:
+            load_config(path, environ={})
+        assert f"[{section}].{key}" in str(caught.value)
+        assert value.strip('"') not in str(caught.value)
+    for value in ("MY_TOKEN", "hf_token", "_x1", ""):
+        path.write_text(f'[{section}]\n{key} = "{value}"\n', encoding="utf-8")
+        assert getattr(getattr(load_config(path, environ={}), section), key) == value
+
+
+def test_missing_slack_token_names_only_a_usual_variable() -> None:
+    settings = PublishSettings(kind="slack", slack_targets=("C0123ABC",))
+    with pytest.raises(MeetscribeError, match=r"in \$SLACK_BOT_TOKEN "):
+        check_publish_config(AppConfig(publish=settings))
+    settings.slack_token_env = "xoxb-1-2-fake"  # A library caller's config is not checked.
+    with pytest.raises(MeetscribeError, match=r"\[publish\]\.slack_token_env") as caught:
+        check_publish_config(AppConfig(publish=settings))
+    assert "xoxb-1" not in str(caught.value)

@@ -452,7 +452,7 @@ def test_recording_nothing_is_an_error(tmp_path: Path) -> None:
     assert (tmp_path / "session.json").is_file()
 
 
-@pytest.mark.parametrize("name", ["session.md", "session.json", "session"])
+@pytest.mark.parametrize("name", ["session.md", "session"])
 def test_note_cannot_replace_a_manifest(tmp_path: Path, name: str) -> None:
     room, other = tmp_path / "room", tmp_path / "other.wav"
     take(room, Opener())
@@ -462,12 +462,13 @@ def test_note_cannot_replace_a_manifest(tmp_path: Path, name: str) -> None:
     for source in (room, room / "mic.wav", other):
         with pytest.raises(AudioError, match=r"overwrite .*session\.json"):
             meeting(tmp_path, source, output=room / name)
-    if name != "session":  # summarize does not add a suffix.
-        with pytest.raises(AudioError, match=r"overwrite .*session\.json"):
-            summarize_file(AppConfig(), note, output=room / name, summarizer=FakeSummarizer())
+    with pytest.raises(AudioError, match=r"overwrite .*session\.json"):
+        summarize_file(AppConfig(), note, output=room / name, summarizer=FakeSummarizer())
     with pytest.raises(AudioError, match=r"overwrite .*session\.json"):
         summarize_file(AppConfig(), room / "session.json", summarizer=FakeSummarizer())
     assert contents(room) == before
+    meeting(tmp_path, other, output=room / "session.json")  # Becomes session.json.md.
+    assert contents(room)["session.json"] == before["session.json"]
 
 
 def test_directory_without_manifest_does_not_gain_a_false_one(tmp_path: Path) -> None:

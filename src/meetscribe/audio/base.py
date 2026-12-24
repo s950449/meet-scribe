@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Protocol
 
 from meetscribe.audio.control import RecordingControl
-from meetscribe.audio.io import prepare_track
+from meetscribe.audio.io import NoAudio, cut_off_message, prepare_track
+from meetscribe.checkpoint import make_private_dir
 from meetscribe.events import stage_event
 from meetscribe.types import AudioTrack, CaptureCapabilities, CaptureResult, ProgressEvent
 
@@ -46,16 +47,28 @@ def normalize_tracks(
     *,
     on_event: Callable[[ProgressEvent], None] | None = None,
 ) -> CaptureResult:
-    """Resample every track to 16 kHz mono PCM."""
+    """Resample every track to 16 kHz mono PCM.
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    A take that was killed right after its start can have an empty track. It is left out
+    with a warning, unless no track has audio.
+    """
+
+    make_private_dir(output_dir)
     if on_event is not None:
         on_event(stage_event("normalize", "start", message="Resampling tracks to 16 kHz mono"))
     tracks: list[AudioTrack] = []
+    empty: list[tuple[AudioTrack, NoAudio]] = []
     for track in capture.tracks:
         dest = output_dir / f"{track.track_id}.wav"
-        prepared = prepare_track(track.path, dest, track.track_id)
+        try:
+            prepared = prepare_track(track.path, dest, track.track_id)
+        except NoAudio as exc:
+            empty.append((track, exc))
+            continue
         tracks.append(prepared)
+        # Only now is it true that the audio in the file is used.
+        if on_event is not None and (problem := cut_off_message(track.path)):
+            on_event(stage_event("normalize", "warning", track_id=track.track_id, message=problem))
         if on_event is not None:
             on_event(
                 stage_event(
@@ -66,6 +79,12 @@ def normalize_tracks(
                     duration_s=round(prepared.duration_s, 3),
                 )
             )
+    if empty and not tracks:
+        raise empty[0][1]
+    for track, reason in empty:
+        if on_event is not None:
+            message = f"{reason}. The transcript will not have the {track.track_id} track."
+            on_event(stage_event("normalize", "warning", track_id=track.track_id, message=message))
     if on_event is not None:
         on_event(stage_event("normalize", "done", message="Audio is 16 kHz mono"))
     return CaptureResult(
