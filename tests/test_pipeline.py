@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from meetscribe.asr.openai_api import OpenAIApiWhisperAsr
 from meetscribe.config import AppConfig, AsrSettings, LlmSettings
@@ -11,8 +12,14 @@ from meetscribe.document import load_document
 from meetscribe.events import StdioSink
 from meetscribe.llm.polisher import OpenAIPolisher
 from meetscribe.llm.summarizer import ExtractiveSummarizer, OpenAISummarizer
-from meetscribe.pipeline import run_meeting, summarize_file
-from meetscribe.types import AsrCapabilities, MeetingSummary, ProgressEvent, TranscriptSegment
+from meetscribe.pipeline import _polish_outcome, run_meeting, summarize_file
+from meetscribe.types import (
+    AsrCapabilities,
+    AttributedUtterance,
+    MeetingSummary,
+    ProgressEvent,
+    TranscriptSegment,
+)
 
 
 def _write_silence(path: Path, *, rate: int = 16000, seconds: float = 0.4) -> None:
@@ -187,3 +194,74 @@ def test_url_credentials_never_reach_events_or_files(tmp_path: Path) -> None:
     for path in tmp_path.rglob("*"):
         assert not path.is_file() or b"FAKEPASS" not in path.read_bytes()
     assert posted == [f"{url}/audio/transcriptions"]
+
+
+@pytest.mark.parametrize(
+    ("text", "status", "message"),
+    [
+        (None, "skip", "Nothing was polished"),
+        ("我們改 API。", "done", "Transcript polished"),
+        ("我們不改 API。", "done", "Transcript polished; 1 marked in the note"),
+    ],
+)
+def test_polish_event_reports_what_happened(tmp_path: Path, text, status, message) -> None:
+    class Chat:
+        def complete(self, *, system: str, user: str) -> str:
+            return json.dumps({"utterances": [{"index": 0, "text": text}]})
+
+    mic = tmp_path / "mic.wav"
+    _write_silence(mic)
+    sink = MemorySink()
+    result = run_meeting(
+        AppConfig(),
+        mic=mic,
+        output=tmp_path / "note.md",
+        sink=sink,
+        asr=FakeAsr(),
+        polisher=OpenAIPolisher(Chat()),
+        do_summary=False,
+    )
+    event = [event for event in sink.events if event.stage == "polish"][-1]
+    assert event.status == status
+    assert event.message.startswith(message)
+    assert dict(event.data)["unpolished"] == (text is None)
+    note = result.markdown_path.read_text(encoding="utf-8")
+    assert ("LLM 潤飾" in note) == (text is not None)
+
+
+def test_polish_event_counts_utterances_left_raw() -> None:
+    raw = AttributedUtterance("Me", "好", 0.0, 1.0, "mic")
+    done = AttributedUtterance("Me", "好", 0.0, 1.0, "mic", polished_text="好。")
+    event = _polish_outcome((raw, done, done))
+    assert event.status == "done"
+    assert event.message == "Polished 2 of 3 utterances; 1 kept as raw text"
+
+
+def test_resume_does_not_reuse_the_previous_polisher_result(tmp_path: Path, monkeypatch) -> None:
+    mic = tmp_path / "mic.wav"
+    _write_silence(mic)
+    calls: list[str] = []
+
+    class Chat:
+        def complete(self, *, system: str, user: str) -> str:
+            calls.append(user)
+            return '{"utterances": [{"index": 0, "text": "我們改 API。"}]}'
+
+    def run(resume: bool) -> None:
+        run_meeting(
+            AppConfig(),
+            mic=mic,
+            output=tmp_path / "note.md",
+            asr=FakeAsr(),
+            polisher=OpenAIPolisher(Chat()),
+            do_summary=False,
+            resume=resume,
+        )
+
+    with monkeypatch.context() as older:
+        older.setattr("meetscribe.pipeline.POLISH_VERSION", 2)
+        run(resume=False)
+        run(resume=True)
+    assert len(calls) == 1
+    run(resume=True)
+    assert len(calls) == 2

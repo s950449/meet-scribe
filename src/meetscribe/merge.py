@@ -1,12 +1,14 @@
 """Assign a speaker to each ASR segment.
 
-The winning turn is the one with the greatest time overlap. Turns that name a
-track only match segments from that track, so a mic utterance is not given to
-the system-audio speaker. Ties keep the earlier turn. A segment with no
-positive overlap becomes ``UNKNOWN``.
+The time that each speaker's turns cover in the segment is added up, and the
+speaker with the largest total wins. Turns that name a track only match segments
+from that track, so a mic utterance is not given to the system-audio speaker. A
+tie goes to the speaker whose turn started first. A segment with no positive
+overlap becomes ``UNKNOWN``.
 
-``overlap`` on the utterance is set when the chosen turn says so, or when a
-second speaker also covers at least ``overlap_ratio`` of the segment.
+``overlap`` on the utterance is set when the chosen speaker's longest turn there
+says so, or when one other speaker's total is at least ``overlap_ratio`` of the
+segment.
 """
 
 from __future__ import annotations
@@ -25,20 +27,20 @@ def assign_speakers(
     overlap_ratio: float = 0.3,
 ) -> list[AttributedUtterance]:
     assigned: list[AttributedUtterance] = []
+    turns = sorted(turns, key=lambda turn: turn.start)
     for segment in segments:
         text = segment.text.strip()
         if not text:
             continue
-        ranked = _ranked_turns(segment, turns)
+        ranked = _ranked_speakers(segment, turns)
         if not ranked:
             speaker_id = UNKNOWN_SPEAKER
             is_overlap = False
         else:
-            _best_overlap, best_turn = ranked[0]
-            speaker_id = best_turn.speaker_id
+            _, speaker_id, flagged = ranked[0]
             duration = max(segment.end - segment.start, 1e-6)
             second_ratio = ranked[1][0] / duration if len(ranked) > 1 else 0.0
-            is_overlap = best_turn.overlap or second_ratio >= overlap_ratio
+            is_overlap = flagged or second_ratio >= overlap_ratio - 1e-9
         assigned.append(
             AttributedUtterance(
                 speaker_id=speaker_id,
@@ -54,21 +56,34 @@ def assign_speakers(
     return assigned
 
 
-def _ranked_turns(
+def _ranked_speakers(
     segment: TranscriptSegment,
     turns: Sequence[SpeakerTurn],
-) -> list[tuple[float, SpeakerTurn]]:
-    ranked: list[tuple[float, SpeakerTurn]] = []
+) -> list[tuple[float, str, bool]]:
+    """Seconds of the segment that each speaker covers, longest first.
+
+    ``turns`` must be sorted by start time.
+
+    The flag is that of the speaker's turn covering the most of the segment.
+    """
+
+    by_speaker: dict[str, list[tuple[float, float, bool]]] = {}
     for turn in turns:
         if turn.track_id is not None and turn.track_id != segment.track_id:
             continue
-        overlap = _overlap(segment.start, segment.end, turn.start, turn.end)
-        if overlap > 0:
-            ranked.append((overlap, turn))
-    # Stable sort: equal overlap and equal turn length keep diarizer order.
-    ranked.sort(key=lambda item: (item[0], item[1].end - item[1].start), reverse=True)
+        start, end = max(segment.start, turn.start), min(segment.end, turn.end)
+        if end > start:
+            by_speaker.setdefault(turn.speaker_id, []).append((start, end, turn.overlap))
+    ranked = []
+    for speaker_id, parts in by_speaker.items():
+        covered = 0.0
+        reached = segment.start
+        for start, end, _ in parts:
+            # Turns of one speaker can overlap; count that time once.
+            covered += max(0.0, end - max(start, reached))
+            reached = max(reached, end)
+        flagged = max(parts, key=lambda part: part[1] - part[0])[2]
+        ranked.append((covered, speaker_id, flagged))
+    # Stable sort: on a tie the speaker whose turn started first wins.
+    ranked.sort(key=lambda item: item[0], reverse=True)
     return ranked
-
-
-def _overlap(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
-    return max(0.0, min(end_a, end_b) - max(start_a, start_b))

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
+from meetscribe.fidelity import change_reasons
+from meetscribe.render.escape import escape_line, escape_lines
 from meetscribe.timestamps import format_timestamp
 from meetscribe.types import ActionItem, AttributedUtterance, MeetingDocument
 
@@ -56,6 +58,9 @@ def group_utterances(
 
 def render_markdown(document: MeetingDocument, *, gap_s: float = DEFAULT_GAP_S) -> str:
     turns = group_utterances(document.utterances, document.speaker_map, gap_s=gap_s)
+    polished = any(item.polished_text not in (None, item.text) for item in document.utterances)
+    # Without any polished_text, polishing was off or gave nothing, and the note is simply raw.
+    attempted = any(item.polished_text is not None for item in document.utterances)
     template = _environment().get_template("meeting.md.j2")
     return template.render(
         title=document.title,
@@ -64,6 +69,12 @@ def render_markdown(document: MeetingDocument, *, gap_s: float = DEFAULT_GAP_S) 
         summary=document.summary,
         action_items=tuple(format_action_item(item) for item in document.summary.action_items),
         turns=turns,
+        polished=polished,
+        unpolished_count=sum(
+            attempted and item.polished_text is None and bool(item.text.strip())
+            for item in document.utterances
+        ),
+        flagged_count=sum(bool(_changes(item)) for item in document.utterances),
     )
 
 
@@ -79,7 +90,7 @@ def format_action_item(item: ActionItem) -> str:
 def _to_turn(chunk: list[AttributedUtterance], speaker_map: dict[str, str]) -> TranscriptTurn:
     first = chunk[0]
     last = chunk[-1]
-    text = "\n".join(item.display_text.strip() for item in chunk if item.display_text.strip())
+    text = "\n".join(line for line in map(_line, chunk) if line)
     return TranscriptTurn(
         speaker_id=first.speaker_id,
         speaker_label=speaker_map.get(first.speaker_id, first.speaker_id),
@@ -90,10 +101,24 @@ def _to_turn(chunk: list[AttributedUtterance], speaker_map: dict[str, str]) -> T
     )
 
 
+def _changes(item: AttributedUtterance) -> tuple[str, ...]:
+    return () if item.polished_text is None else change_reasons(item.text, item.polished_text)
+
+
+def _line(item: AttributedUtterance) -> str:
+    """The text to read, with the original beside it when polishing changed it a lot."""
+
+    line = escape_line(item.display_text)
+    reasons = _changes(item)
+    if reasons:
+        line += f"（⚠ 潤飾後{'、'.join(reasons)}，原文：{escape_line(item.text)}）"
+    return line
+
+
 def _environment() -> Environment:
     if not TEMPLATE_DIR.is_dir():
         raise FileNotFoundError(f"Markdown templates are missing: {TEMPLATE_DIR}")
-    return Environment(
+    environment = Environment(
         loader=FileSystemLoader(TEMPLATE_DIR),
         autoescape=False,
         undefined=StrictUndefined,
@@ -101,3 +126,6 @@ def _environment() -> Environment:
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
+    environment.filters["line"] = escape_line
+    environment.filters["lines"] = escape_lines
+    return environment

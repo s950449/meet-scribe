@@ -15,6 +15,11 @@ from meetscribe.net import (
     openai_http_options,
     redirect_message,
 )
+from meetscribe.text import load_json
+
+
+class LlmTruncated(LlmError):
+    """The reply stopped at the token limit, so it is incomplete."""
 
 
 class ChatClient(Protocol):
@@ -113,56 +118,93 @@ class OpenAIChatClient:
             raise LlmError(f"LLM request to {display_url(self.base_url)} failed: {reason}") from exc
         if not response.choices:
             raise LlmError("LLM returned no choices")
+        if getattr(response.choices[0], "finish_reason", None) == "length":
+            raise LlmTruncated(
+                "The LLM reply was cut off because it reached the token limit. Raise the "
+                "server's context or output limit, or lower [llm].context_tokens so that "
+                "each request is smaller."
+            )
         return visible_completion(response.choices[0].message)
 
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
-_GEMMA_THOUGHT = re.compile(r"<\|channel>thought\s*.*?<channel\|>\s*", re.DOTALL)
-_THINK_TOKEN = re.compile(r"<\|think\|>\s*")
+# Reasoning markup: Qwen ``<think>``, Gemma 4 ``<|channel>thought``, and a bare token.
+_THINK_OPEN = re.compile(r"<think>|<\|channel>thought|<\|think\|>", re.IGNORECASE)
+_THINK_CLOSE = {
+    "<think>": re.compile(r"</think>", re.IGNORECASE),
+    "<|channel>thought": re.compile(r"<channel\|>", re.IGNORECASE),
+}
+# Each failed attempt can read the rest of the reply, so their number is limited.
+_MAX_JSON_ATTEMPTS = 200
 
 
 def strip_thinking(text: str) -> str:
-    """Drop reasoning channels so JSON parsing sees only the answer.
+    """Drop reasoning that comes before the answer.
 
     llama-server may leave Qwen ``<think>`` blocks or Gemma 4
     ``<|channel>thought`` blocks in ``message.content`` when reasoning is
-    enabled. ``reasoning_content`` is ignored by the caller.
+    enabled. A reply that is JSON as a whole, and everything from the first
+    brace outside a block, is left alone: there such a tag is something a
+    speaker said. ``reasoning_content`` is ignored by the caller.
     """
 
-    cleaned = _THINK_BLOCK.sub("", text)
-    cleaned = _GEMMA_THOUGHT.sub("", cleaned)
-    cleaned = _THINK_TOKEN.sub("", cleaned)
-    cleaned = _strip_unclosed_think(cleaned)
-    return cleaned.strip()
+    cleaned = text.strip()
+    if _whole_json(cleaned) is not None:
+        return cleaned
+    kept: list[str] = []
+    position = 0
+    while True:
+        opened = _THINK_OPEN.search(cleaned, position)
+        if opened is None or "{" in cleaned[position : opened.start()]:
+            kept.append(cleaned[position:])
+            break
+        kept.append(cleaned[position : opened.start()])
+        position = opened.end()
+        close = _THINK_CLOSE.get(opened.group().lower())
+        if close is None:
+            continue
+        closed = close.search(cleaned, position)
+        if closed is None:
+            kept.append(_last_json_object(cleaned[position:]))
+            break
+        position = closed.end()
+    return "".join(kept).strip()
 
 
-def _strip_unclosed_think(text: str) -> str:
-    """Keep a JSON object when ``<think>`` is never closed.
+def _last_json_object(text: str) -> str:
+    """Return the last object in reasoning that was never closed: the answer follows it."""
 
-    Braces inside the reasoning are skipped unless they decode as an object.
-    The last object wins, which is the answer after the reasoning.
-    """
-
-    match = re.search(r"<think>", text, flags=re.IGNORECASE)
-    if match is None:
-        return text
-    prefix = text[: match.start()]
-    rest = text[match.end() :]
     decoder = json.JSONDecoder()
-    found: str | None = None
-    for index, char in enumerate(rest):
-        if char != "{":
-            continue
+    found = ""
+    attempts = 0
+    start = text.find("{")
+    while start >= 0 and attempts < _MAX_JSON_ATTEMPTS:
         try:
-            value, end = decoder.raw_decode(rest[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            found = rest[index : index + end]
-    if found is not None:
-        return prefix + found
-    return prefix
+            _, end = decoder.raw_decode(text, start)
+            found = text[start:end]
+        except (ValueError, RecursionError):
+            attempts += 1
+            end = start + 1
+        start = text.find("{", end)
+    return found
+
+
+def _unfenced(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text[3:]
+        if text[:4].lower() == "json":
+            text = text[4:]
+    return text.removesuffix("```").strip()
+
+
+def _whole_json(text: str) -> dict[str, object] | None:
+    try:
+        parsed = load_json(_unfenced(text))
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        raise LlmError("LLM JSON response must be an object")
+    return parsed
 
 
 def visible_completion(message: object) -> str:
@@ -189,19 +231,17 @@ def visible_completion(message: object) -> str:
 def extract_json_object(text: str) -> dict[str, object]:
     """Parse a JSON object, including fenced blocks and leading prose."""
 
-    cleaned = text.strip()
-    cleaned = _FENCE.sub("", cleaned).strip()
+    parsed = _whole_json(text)
+    if parsed is not None:
+        return parsed
+    cleaned = _unfenced(strip_thinking(text))
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        raise LlmError("LLM response did not contain a JSON object")
     try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start < 0 or end <= start:
-            raise LlmError("LLM response did not contain a JSON object") from None
-        try:
-            parsed = json.loads(cleaned[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise LlmError(f"LLM response was not valid JSON: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise LlmError("LLM JSON response must be an object")
+        # The slice starts with a brace, so this can only be an object.
+        parsed = load_json(cleaned[start : end + 1])
+    except ValueError as exc:
+        raise LlmError(f"LLM response was not valid JSON: {exc}") from exc
     return parsed

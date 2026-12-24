@@ -28,6 +28,7 @@ from meetscribe.diarization.base import DiarizationBackend
 from meetscribe.document import document_to_dict, load_document
 from meetscribe.errors import AudioError
 from meetscribe.events import log_event, stage_event
+from meetscribe.fidelity import change_reasons
 from meetscribe.hardware import HardwareInfo, detect_hardware, recommended_diarization
 from meetscribe.llm.factory import build_polisher, build_summarizer
 from meetscribe.llm.polisher import IdentityPolisher
@@ -51,6 +52,9 @@ if TYPE_CHECKING:
     from meetscribe.audio.live import LiveWorker
 
 PENDING_SUMMARY = "（尚未摘要。執行 meetscribe summarize 以產生摘要。）"
+# Raise this when polishing accepts or stores replies differently, so that --resume polishes
+# and summarizes again instead of reusing the older result.
+POLISH_VERSION = 3
 AGENT_PENDING_SUMMARY = "（等待外部 agent 潤飾與摘要。）"
 NO_SUMMARY = "（未產生摘要。）"
 
@@ -293,6 +297,7 @@ def run_meeting(
         llm_config.pop("api_key_env", None)
         polish_key = fingerprint(
             (
+                POLISH_VERSION,
                 inputs,
                 asr_config,
                 diar_key,
@@ -493,10 +498,33 @@ def _polish(
                 ),
             )
         )
-    polished = chosen.polish(utterances, on_event=events.emit)
+    polished = tuple(chosen.polish(utterances, on_event=events.emit))
     if not isinstance(chosen, IdentityPolisher):
-        events.emit(stage_event("polish", "done", message="Transcript polished"))
-    return tuple(polished)
+        events.emit(_polish_outcome(polished))
+    return polished
+
+
+def _polish_outcome(polished: Sequence[AttributedUtterance]) -> ProgressEvent:
+    total = len(polished)
+    raw = sum(item.polished_text is None for item in polished)
+    flagged = sum(
+        item.polished_text is not None and bool(change_reasons(item.text, item.polished_text))
+        for item in polished
+    )
+    status, message = "done", "Transcript polished" if polished else "No utterances to polish"
+    if raw and raw == total:
+        status = "skip"
+        message = (
+            f"Nothing was polished: the LLM gave no usable text for {total} utterance(s). "
+            "The note keeps the raw transcript"
+        )
+    elif raw:
+        message = f"Polished {total - raw} of {total} utterances; {raw} kept as raw text"
+    if flagged:
+        message += f"; {flagged} marked in the note because they differ a lot from the raw text"
+    return stage_event(
+        "polish", status, message=message, utterances=total, unpolished=raw, flagged=flagged
+    )
 
 
 def _summarize(

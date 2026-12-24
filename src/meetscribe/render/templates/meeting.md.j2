@@ -1,17 +1,17 @@
-# {{ title }}
+# {{ title | line }}
 
 - **時間**：{{ started_at }}
-- **參與者**：{{ participants | join("、") if participants else "（未標註）" }}
+- **參與者**：{{ participants | map("line") | join("、") if participants else "（未標註）" }}
 
 ## 摘要
 
-{{ summary.overview }}
+{{ summary.overview | lines }}
 
 ### 重點
 
 {% if summary.key_points %}
 {% for item in summary.key_points %}
-- {{ item }}
+- {{ item | line }}
 {% endfor %}
 {% else %}
 - （無）
@@ -21,7 +21,7 @@
 
 {% if summary.decisions %}
 {% for item in summary.decisions %}
-- {{ item }}
+- {{ item | line }}
 {% endfor %}
 {% else %}
 - （無）
@@ -31,17 +31,29 @@
 
 {% if action_items %}
 {% for item in action_items %}
-- {{ item }}
+- {{ item | line }}
 {% endfor %}
 {% else %}
 - （無）
 {% endif %}
 
-## 逐字稿
+## 逐字稿{{ "（LLM 潤飾）" if polished }}
 
+{% if polished or unpolished_count %}
+{% if polished %}
+> 以下文字經 LLM 潤飾，可能與原話不同。原始辨識文字保存在同名 JSON 檔的 `text` 欄位。
+{% endif %}
+{% if unpolished_count %}
+> 其中 {{ unpolished_count }} 句未潤飾，保留原始辨識文字。
+{% endif %}
+{% if flagged_count %}
+> 標示 ⚠ 的 {{ flagged_count }} 句與原文差異較大，請對照原文。這只是粗略比對，沒有標示不代表語意正確。
+{% endif %}
+
+{% endif %}
 {% if turns %}
 {% for turn in turns %}
-### {{ turn.heading }}
+### {{ turn.heading | line }}
 
 {{ turn.text }}
 

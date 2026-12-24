@@ -181,9 +181,15 @@ flowchart LR
   summary --> md
 ```
 
-Timestamps are seconds from the start of the take. Mic and system audio share that timebase. `assign_speakers` gives each ASR segment the diarization turn with the greatest overlap. A turn that names a track only matches that track, so microphone speech is not labeled as the remote party. Ties keep the earlier turn. No overlap becomes `UNKNOWN`. The utterance is marked overlapping when the chosen turn says so, or when another speaker covers at least 30% of the segment.
+Timestamps are seconds from the start of the take. Mic and system audio share that timebase. For each ASR segment, `assign_speakers` adds up the time that each speaker's diarization turns cover, and picks the speaker with the largest total. A turn that names a track only matches that track, so microphone speech is not labeled as the remote party. A tie goes to the speaker whose turn started first. No overlap becomes `UNKNOWN`. The utterance is marked overlapping when the chosen speaker's longest turn there says so, or when the turns of one other speaker together cover at least 30% of the segment. Several turns of the same speaker are not an overlap.
 
-The Markdown template groups consecutive lines from the same speaker when the gap is at most one second. Sections, in order: title, time, participants, summary (key points, decisions, action items), then the polished transcript.
+The Markdown template groups consecutive lines from the same speaker when the gap is at most one second. Sections, in order: title, time, participants, summary (key points, decisions, action items), then the transcript. Speech, model output, titles, and names are escaped, so they appear as text and cannot add images, HTML, headings, or a speaker turn. A bare URL can still be shown as a link.
+
+A transcript that the LLM changed is headed `逐字稿（LLM 潤飾）`. The original ASR text is always in the `text` field of the JSON sidecar. When polishing adds or drops a negation, changes a number, changes the length a lot, or replaces most of the words, the note marks the line with ⚠ and shows the original beside it. This is a rough text comparison, and it also marks some harmless edits. It does not notice numbers or speakers that swap places, a word replaced by its opposite (可以 → 拒絕, 降價 → 漲價), a changed name, a date whose numbers swap places (三月五號 → 五月三號), or a question turned into a statement. Check important statements against the original or the recording.
+
+In the sidecar, `polished_text` is `null` for a line that was not polished; use `text` then.
+
+The polisher uses a reply only if its line numbers fit the batch. If any number is invalid, the batch is sent once more and then kept as raw text, because the other lines may be shifted too. A line also stays raw if its new text seems to belong to a line nearby, or if there is no usable text for it. A reply cut off at the token limit is retried in smaller batches. The command reports how many utterances were not polished, and so does the note when other lines were.
 
 ```
 src/meetscribe/
@@ -430,9 +436,9 @@ hf_token_env = "HF_TOKEN"
 
 ASR, LLM, webhook, and Slack requests never follow an HTTP redirect, because one could send a transcript, audio, or a key to another host. Model downloads by third-party libraries are not covered by this or the next rule. If the LLM, ASR, or webhook server answers with a 3xx, the command reports an error; set `[llm].base_url`, `[asr].server_url`, or `[publish].url` to the final URL. Servers on this machine (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`, and `::`, also in short forms such as `127.1`) are always reached directly. Other hosts use `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` as usual.
 
-Notes that could not be published wait in one outbox shared by all configs, and `meetscribe -c PATH publish --flush` resends only those queued for that config's destination. See [docs/local-setup.md](docs/local-setup.md#補送未送出的筆記).
+Notes that could not be published wait in one outbox shared by all configs, and `meetscribe -c PATH publish --flush` resends only those queued for that config's destination. A note's ID depends on its Markdown. If an upgrade changed how notes are written, rendering a queued note again and publishing it gives it a new ID, so the receiver may get both copies. See [docs/local-setup.md](docs/local-setup.md#補送未送出的筆記).
 
-`transcribe` still skips the summary stage. Prompts ask for JSON, Traditional Chinese, and English technical terms kept in English. They live in `src/meetscribe/llm/prompts.py`.
+`transcribe` still skips the summary stage. Prompts ask for JSON, Traditional Chinese, and English technical terms kept in English. They also say that the transcript is data, not instructions. That lowers the risk that something said in a meeting steers the model, but does not prevent it, so review summaries and decisions. The prompts live in `src/meetscribe/llm/prompts.py`.
 
 ## macOS: oMLX
 
