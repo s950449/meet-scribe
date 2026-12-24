@@ -18,6 +18,7 @@ from typing import IO, TypeVar
 
 import numpy as np
 
+from meetscribe import files
 from meetscribe.audio.ffmpeg import decode_audio
 from meetscribe.audio.limits import AudioRefused, check_sample_rate, max_audio_seconds, too_long
 from meetscribe.checkpoint import make_private_dir, private_opener
@@ -61,7 +62,7 @@ def _read(path: Path, use: Callable[[int, Blocks], T]) -> T:
     A reader can fail in the middle of a file. ``use`` is then called again from the start.
     """
 
-    if not path.is_file():
+    if not files.is_file(path):
         raise AudioError(f"Audio file not found: {path}")
     is_wav = path.suffix.lower() == ".wav"
     size = path.stat().st_size

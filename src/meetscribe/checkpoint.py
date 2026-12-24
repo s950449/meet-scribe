@@ -13,7 +13,7 @@ from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
-from meetscribe import types
+from meetscribe import files, types
 from meetscribe.errors import MeetscribeError
 
 T = TypeVar("T")
@@ -161,7 +161,7 @@ class Checkpoint:
         if not resume:
             self._save()
             return
-        if not self.path.is_file():
+        if not files.is_file(self.path):
             raise MeetscribeError(f"No checkpoint found: {self.path}")
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))

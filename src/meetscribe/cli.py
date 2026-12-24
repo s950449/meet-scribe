@@ -497,7 +497,14 @@ def _publish(
         return
     if outcome.sent:
         sink.emit(ProgressEvent(stage="publish", event="log", message=f"Published {note.name}"))
-        queued = count_matching(config)
+        try:
+            queued = count_matching(config)
+        except MeetscribeError as exc:  # The note is delivered all the same.
+            message = f"{exc}. Older notes may still be queued there."
+            sink.emit(
+                ProgressEvent(stage="publish", event="log", status="warning", message=message)
+            )
+            return
         if queued:
             sink.emit(
                 ProgressEvent(

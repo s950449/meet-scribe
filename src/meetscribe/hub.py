@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -11,6 +12,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
+from meetscribe import files as paths
 from meetscribe.errors import BackendNotInstalled, ModelMissing
 from meetscribe.events import log_event
 from meetscribe.net import display_url
@@ -68,13 +70,16 @@ def local_path(model: str) -> Path | None:
     except RuntimeError as exc:
         raise ModelMissing(f"Model path not found: {model} ({exc})") from exc
     # A file keeps its name: in the Hugging Face cache it is a link to one without a name.
-    return path.resolve() if path.is_dir() else path.parent.resolve() / path.name
+    return path.resolve() if paths.is_dir(path) else path.parent.resolve() / path.name
 
 
 def shadow_note(model: str) -> str | None:
     """Say that a file or directory in the current directory has the name of the model id."""
 
-    if not model or not Path(model).exists():
+    try:
+        if not model or not Path(model).exists():
+            return None
+    except OSError:  # Only a hint: a folder without permission, or a name that is too long.
         return None
     return (
         f"{model} also exists in the current directory and is not used, because a plain name "
@@ -116,7 +121,7 @@ def fetch_snapshot(
 
     def missing(path: Path, names: Sequence[str]) -> list[str]:
         # An interrupted download can leave a link without its file.
-        return [name for name in names if not any(item.exists() for item in path.glob(name))]
+        return [name for name in names if not any(map(paths.exists, path.glob(name)))]
 
     try:
         cached = Path(
@@ -131,14 +136,14 @@ def fetch_snapshot(
 
     folder = Path(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"))
     ref = folder / "refs" / revision  # The library notes the commit of a branch here.
-    wanted = folder / "snapshots" / (ref.read_text().strip() if ref.is_file() else revision)
+    _check_readable(folder, folder / "refs", folder / "snapshots", folder / "blobs", ref)
+    wanted = folder / "snapshots" / (ref.read_text().strip() if paths.is_file(ref) else revision)
+    _check_readable(*(wanted / name for name in {".", *(str(Path(n).parent) for n in needed)}))
     if chosen is None:
         # The wanted one may be there in part, after a download that did not finish.
-        others = [
-            path
-            for path in (folder / "snapshots").glob("*")
-            if path != wanted and not missing(path, required)
-        ]
+        copies = list((folder / "snapshots").glob("*"))
+        _check_readable(*copies)
+        others = [path for path in copies if path != wanted and not missing(path, required)]
         if others:
             other = max(others, key=lambda path: path.stat().st_mtime).name
             raise ModelMissing(
@@ -192,6 +197,17 @@ def fetch_snapshot(
     if absent := missing(path, needed):
         raise ModelMissing(f"{repo} at revision {revision} has no {', '.join(absent)}.")
     return path
+
+
+def _check_readable(*places: Path) -> None:
+    """Stop where a part of the cache would seem to be missing, and be downloaded again."""
+
+    for place in places:
+        mode = os.R_OK | (os.X_OK if paths.is_dir(place) else 0)
+        if paths.exists(place) and not os.access(place, mode):
+            raise ModelMissing(
+                f"No permission to read {place} in the model cache. Nothing was downloaded."
+            )
 
 
 @contextmanager

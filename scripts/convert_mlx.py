@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from hf_snapshot import BREEZE, add_arguments, snapshot, user_path
+from hf_snapshot import BREEZE, add_arguments, present, snapshot, user_path
 
 OLD = ".before-convert"
 
@@ -112,7 +113,7 @@ def main() -> int:
 def _replaceable(destination: Path) -> bool:
     """Whether there is nothing to lose: no files, or a Whisper checkpoint in MLX format."""
 
-    if not destination.exists():
+    if not present(destination):
         return True
     if not destination.is_dir():
         return False
@@ -140,7 +141,7 @@ def _install(config: Path, weights: Path, destination: Path) -> None:
     kept, placed = [], []
     try:
         for name in names:
-            if (destination / name).exists():
+            if os.path.lexists(destination / name):
                 (destination / name).replace(destination / (name + OLD))
                 kept.append(name)
         for name, source in (("weights.safetensors", weights), ("config.json", config)):

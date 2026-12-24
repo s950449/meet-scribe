@@ -40,6 +40,18 @@ def user_path(value: str) -> Path:
         raise SystemExit(f"Path not found: {value} ({exc})") from exc
 
 
+def present(path: Path) -> bool:
+    """Path.exists(), which on Python 3.14 also says no when permission is denied."""
+
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise SystemExit(f"Cannot access {path}: {exc.strerror}") from exc
+    return True
+
+
 def snapshot(
     model: str,
     revision: str,
@@ -61,7 +73,7 @@ def snapshot(
         return path
     if not any((path / name).exists() for name in SAFE_WEIGHTS):
         raise SystemExit(f"{path} has no safetensors weights. See --allow-pickle.")
-    if pickle_first and (path / "pytorch_model.bin").exists():
+    if pickle_first and present(path / "pytorch_model.bin"):
         raise SystemExit(
             f"{path} holds pytorch_model.bin, which the converter prefers. Loading it can run "
             "code from the model; pass --allow-pickle to accept that."
@@ -72,7 +84,7 @@ def snapshot(
 def _directory(model: str, revision: str, allow_pickle: bool, extra: tuple[str, ...]) -> Path:
     if model.startswith((".", "~")) or Path(model).is_absolute():
         path = user_path(model)
-        if not path.is_dir():
+        if not present(path) or not path.is_dir():
             raise SystemExit(f"Model directory not found: {path}")
         return path
     try:

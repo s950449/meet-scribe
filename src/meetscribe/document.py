@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from meetscribe import files
 from meetscribe.checkpoint import atomic_text
 from meetscribe.errors import MeetscribeError
 from meetscribe.text import load_json, replace_surrogates
@@ -42,7 +43,7 @@ def is_sidecar(path: Path) -> bool:
 
 def load_document(path: Path) -> MeetingDocument:
     try:
-        if not path.is_file():
+        if not files.is_file(path):
             raise MeetscribeError(f"Meeting JSON not found: {path}")
         data = load_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

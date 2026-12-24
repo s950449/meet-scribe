@@ -7,6 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from meetscribe import files
 from meetscribe.errors import AudioError, MeetscribeError
 
 WINDOWS = sys.platform == "win32"
@@ -57,7 +58,7 @@ def find_whisper_cli(configured: str = "") -> str | None:
     # A bare name is looked up on PATH, never in the current directory.
     if Path(candidate).name != candidate or candidate.startswith("~"):
         path = user_path(candidate, "MEETSCRIBE_WHISPER_CPP or [asr].whisper_cpp_bin")
-        if os.path.isfile(path):
+        if files.is_file(path):
             return str(path)
     return find_program(candidate or "whisper-cli")
 

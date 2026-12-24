@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import IO, Any
 
+from meetscribe import files
 from meetscribe.agent import INSTRUCTIONS, agent_payload, save_revision
 from meetscribe.checkpoint import make_private_dir, private_opener
 from meetscribe.errors import MeetscribeError
@@ -163,10 +164,10 @@ class TranscriptionJobs:
                 "A transcription is already running or still stopping; wait or cancel it"
             )
         audio = Path(source).expanduser().resolve()
-        if not audio.exists():
+        if not files.exists(audio):
             raise MeetscribeError(f"Audio source not found: {audio}")
         remote = Path(system).expanduser().resolve() if system else None
-        if remote is not None and not remote.is_file():
+        if remote is not None and not files.is_file(remote):
             raise MeetscribeError(f"System audio not found: {remote}")
         job_id = uuid.uuid4().hex
         directory = self.root / job_id

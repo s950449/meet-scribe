@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from meetscribe import files
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.io import probe_wav
 from meetscribe.audio.take import listed_tracks
@@ -53,10 +54,7 @@ class FileInput:
         control: RecordingControl | None = None,
     ) -> CaptureResult:
         del output_dir, duration_s, on_event, on_chunk, control
-        try:
-            pairs = self._tracks()
-        except OSError as exc:  # A parent directory without search permission.
-            raise AudioError(f"Cannot open {exc.filename}: {exc.strerror}") from exc
+        pairs = self._tracks()
         started = self.started_at or _mtime_or_now(pairs[0][1])
         tracks: list[AudioTrack] = []
         for track_id, path in pairs:
@@ -77,23 +75,23 @@ class FileInput:
         if self.mic is None:
             raise AudioError("File input needs a microphone audio path")
         mic, system = _resolve_session(self.mic, self.system)
-        if not mic.is_file():
+        if not files.is_file(mic):
             raise AudioError(f"Audio file not found: {mic}")
         tracks = [("mic", mic)]
         if system is not None:
-            if not system.is_file():
+            if not files.is_file(system):
                 raise AudioError(f"System audio file not found: {system}")
             tracks.append(("system", system))
         return tracks
 
 
 def _resolve_session(source: Path, system: Path | None) -> tuple[Path, Path | None]:
-    if source.is_dir():
+    if files.is_dir(source):
         listed = listed_tracks(source)
         if listed is not None and "mic" not in listed:
             raise AudioError(f"session.json in {source} lists no mic track")
         mic = source / "mic.wav"
-        if not mic.is_file():
+        if not files.is_file(mic):
             raise AudioError(f"No mic.wav in session directory {source}")
         session_system = source / "system.wav"
         if system is not None:
@@ -101,7 +99,7 @@ def _resolve_session(source: Path, system: Path | None) -> tuple[Path, Path | No
         if listed is not None:
             # A listed track that is missing is reported by the caller.
             return mic, session_system if "system" in listed else None
-        if session_system.is_file():
+        if files.is_file(session_system):
             return mic, session_system
         return mic, None
     return source, system

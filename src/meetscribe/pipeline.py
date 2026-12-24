@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from meetscribe import files
 from meetscribe.asr.base import AsrBackend
 from meetscribe.audio.base import normalize_tracks
 from meetscribe.audio.control import RecordingControl
@@ -237,7 +238,7 @@ def run_meeting(
     captured = FileInput(mic=mic, system=system).record(scratch / "raw")
     if resume and work_dir is None and output is not None:
         earlier = _earlier_work_dir(output)
-        if earlier is not None and not os.path.isfile(scratch / "checkpoint.json"):
+        if earlier is not None and not files.is_file(scratch / "checkpoint.json"):
             inputs = _inputs(captured.tracks)
             asr_config = _asr_config(config, asr, reg, hw)
             if _belongs_to(earlier, inputs, asr_config, _diar_key(config, inputs, diarizer)):
@@ -733,7 +734,7 @@ def _check_destination(
     outputs = (markdown_path, json_path)
     _check_location(outputs)
     if any(
-        track == target.resolve() or (target.exists() and track.samefile(target))
+        track == target.resolve() or (files.exists(target) and track.samefile(target))
         for track in audio
         for target in outputs
     ):
@@ -751,7 +752,7 @@ def _check_destination(
             f"Output would overwrite {json_path}, which is not a meetscribe transcript. {advice}"
         )
     if os.path.lexists(markdown_path):
-        empty = markdown_path.is_file() and markdown_path.stat().st_size == 0
+        empty = files.is_file(markdown_path) and markdown_path.stat().st_size == 0
         if not empty and not json_path.exists():
             raise AudioError(
                 f"Output would overwrite {markdown_path}, which has no meetscribe transcript "
@@ -767,7 +768,7 @@ def _check_destination(
     elif json_path.exists():
         for suffix in MARKDOWN_SUFFIXES:
             other = markdown_path.with_suffix(suffix)
-            if other.exists():
+            if files.exists(other):
                 raise AudioError(f"Output would overwrite {json_path} of {other}. {advice}")
     handoff = json_path.with_suffix(".agent.json")
     if agent and os.path.lexists(handoff) and not _is_handoff(handoff):
@@ -848,9 +849,9 @@ def _remove_normalized(files: Sequence[Path]) -> None:
 def _audio_destination(work_dir: Path, markdown_path: Path) -> Path:
     """The new directory for --keep-audio. Raises AudioError if it cannot be used."""
     dest = markdown_path.with_name(markdown_path.stem + ".audio")
-    resolved_dest, scratch = dest.resolve(), work_dir.resolve()
-    if dest.exists():
+    if files.exists(dest, follow_symlinks=False):  # A dangling link would stop mkdir too.
         raise AudioError(f"Audio output already exists: {dest}. Choose another --output.")
+    resolved_dest, scratch = dest.resolve(), work_dir.resolve()
     if resolved_dest.is_relative_to(scratch) or scratch.is_relative_to(resolved_dest):
         raise AudioError("Audio output overlaps the work directory. Choose another --output.")
     return dest

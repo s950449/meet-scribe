@@ -15,6 +15,7 @@ from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from meetscribe import files
 from meetscribe.errors import ConfigError
 from meetscribe.net import display_url, is_loopback
 
@@ -286,7 +287,7 @@ def load_config(
     config = AppConfig()
     unknown: list[str] = []
     file_path, required = locate_config_file(path, environ=env, home=home)
-    if file_path is not None and file_path.is_file():
+    if file_path is not None and files.is_file(file_path):
         data = _read_toml(file_path)
         unknown = _unknown_settings(data)
         config = _merge_toml(config, data)

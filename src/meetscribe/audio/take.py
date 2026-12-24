@@ -6,13 +6,13 @@ A take is ``mic.wav``, ``system.wav``, and the ``session.json`` written when it 
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import count
 from pathlib import Path
 
+from meetscribe import files
 from meetscribe.checkpoint import lock_exclusive, make_private_dir, private_opener
 from meetscribe.errors import AudioError
 
@@ -26,7 +26,7 @@ def ensure_unused(directory: Path) -> None:
     """Refuse a directory that already holds any part of a take."""
 
     for name in (*TRACK_FILES, MANIFEST):
-        if os.path.lexists(directory / name):
+        if files.exists(directory / name, follow_symlinks=False):
             raise AudioError(
                 f"{directory} already holds a recording ({name}). Choose another --output-dir."
             )
@@ -78,7 +78,7 @@ def listed_tracks(directory: Path) -> tuple[str, ...] | None:
     """
 
     path = directory / MANIFEST
-    if not os.path.lexists(path):
+    if not files.exists(path, follow_symlinks=False):
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))

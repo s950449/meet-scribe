@@ -13,6 +13,7 @@ entries that match the current config.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import IO
 
+from meetscribe import files
 from meetscribe.checkpoint import (
     atomic_text,
     lock_exclusive,
@@ -79,7 +81,7 @@ def default_outbox(environ: Mapping[str, str] | None = None, home: Path | None =
 
 
 def build_payload(markdown_path: Path, json_path: Path | None = None) -> dict[str, object]:
-    if not markdown_path.is_file():
+    if not files.is_file(markdown_path):
         raise MeetscribeError(f"Meeting note not found: {markdown_path}")
     sidecar = json_path or markdown_path.with_suffix(".json")
     document = load_document(sidecar)
@@ -248,7 +250,7 @@ def flush_outbox(
 
     check_publish_config(config)
     directory = outbox or default_outbox()
-    if not directory.is_dir():
+    if not files.is_dir(directory):
         _forced_names(send_here, directory)
         return 0, []
     try:
@@ -328,7 +330,13 @@ def _flush(config: AppConfig, directory: Path, forced: set[str]) -> tuple[int, l
 
 def pending(outbox: Path | None = None) -> list[Path]:
     directory = outbox or default_outbox()
-    return sorted(directory.glob("*.json")) if directory.is_dir() else []
+    if not files.is_dir(directory):
+        return []
+    try:  # Path.glob would find nothing in a directory that cannot be read.
+        names = fnmatch.filter(os.listdir(directory), "*.json")
+    except OSError as exc:
+        raise MeetscribeError(f"Cannot read the outbox {directory}: {exc.strerror}") from exc
+    return sorted(directory / name for name in names)
 
 
 def count_matching(config: AppConfig, outbox: Path | None = None) -> int:

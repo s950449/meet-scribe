@@ -10,6 +10,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
+from meetscribe import files
 from meetscribe.errors import ModelMissing
 from meetscribe.hub import local_path, shadow_note, split_revision
 from meetscribe.programs import user_path
@@ -88,7 +89,7 @@ def resolve_ggml_file(model: str, fallback_model: str, model_dir: Path) -> tuple
 
     filename = GGML_FILES.get(selected, f"{_slug(selected)}.bin")
     wanted = model_dir / filename
-    if wanted.is_file():
+    if files.is_file(wanted):
         return wanted, note
 
     if selected == BREEZE:
@@ -97,7 +98,7 @@ def resolve_ggml_file(model: str, fallback_model: str, model_dir: Path) -> tuple
             f"GGML weights for {BREEZE} were not found at {wanted}. "
             "Convert them with scripts/convert_ggml.py."
         )
-        if turbo.is_file():
+        if files.is_file(turbo):
             return turbo, join_notes(warning + f" Using {turbo.name} until then.", note)
         raise ModelMissing(join_notes(_ggml_missing(model_dir, wanted, turbo), note))
 
@@ -168,7 +169,7 @@ def join_notes(text: str, note: str | None) -> str:
 
 
 def _is_openvino_dir(path: Path) -> bool:
-    return path.is_dir() and any((path / name).is_file() for name in _OPENVINO_MARKERS)
+    return files.is_dir(path) and any(files.is_file(path / name) for name in _OPENVINO_MARKERS)
 
 
 def _slug(value: str) -> str:

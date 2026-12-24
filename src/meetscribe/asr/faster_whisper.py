@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from meetscribe import files
 from meetscribe.asr.models import converted_repo, existing_path, join_notes
 from meetscribe.errors import BackendNotInstalled
 from meetscribe.events import log_event
@@ -204,7 +205,7 @@ def _load_model(
             setting="[asr].model",
             on_event=on_event,
         )
-    if not (path / "tokenizer.json").is_file() and on_event is not None:
+    if not files.is_file(path / "tokenizer.json") and on_event is not None:
         on_event(
             log_event(
                 "asr",
