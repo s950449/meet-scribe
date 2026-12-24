@@ -7,6 +7,10 @@ import re
 from typing import Any
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+# A model's name, or owner/name, with an optional revision: no folders, URL or password.
+_NAME = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+_MODEL = rf"{_NAME}(?:/{_NAME})?(?:@{_NAME})?"
+_TRACK_MODELS = rf"[A-Za-z0-9_-]+: {_MODEL}(?:; [A-Za-z0-9_-]+: {_MODEL})+"
 _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f]")
 
 
@@ -29,6 +33,18 @@ def load_json(raw: str | bytes) -> Any:
         return replace_surrogates(json.loads(raw))
     except RecursionError as exc:
         raise ValueError("JSON is nested too deeply") from exc
+
+
+def is_model_name(text: str) -> bool:
+    """Whether the text can be shown as the name of a model."""
+
+    return re.fullmatch(_MODEL, text) is not None
+
+
+def is_used_model(text: object) -> bool:
+    """Whether this is the name of a model, or ``mic: name; system: name``."""
+
+    return isinstance(text, str) and re.fullmatch(f"{_MODEL}|{_TRACK_MODELS}", text) is not None
 
 
 def one_line(text: str) -> str:

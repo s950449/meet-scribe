@@ -6,7 +6,7 @@ import json
 import sys
 from typing import TextIO
 
-from meetscribe.types import ProgressEvent
+from meetscribe.types import EventSink, ProgressEvent
 
 
 def stage_event(
@@ -30,10 +30,13 @@ def stage_event(
     )
 
 
-def log_event(stage: str, message: str, **data: object) -> ProgressEvent:
+def log_event(
+    stage: str, message: str, *, status: str | None = None, **data: object
+) -> ProgressEvent:
     payload = tuple(sorted(data.items()))
     return ProgressEvent(
         stage=stage,
+        status=status,
         message=message,
         event="log",
         data=payload,
@@ -43,6 +46,26 @@ def log_event(stage: str, message: str, **data: object) -> ProgressEvent:
 class NullSink:
     def emit(self, event: ProgressEvent) -> None:
         del event
+
+
+class OncePerRun:
+    """Pass events on, but the same message about the backend or its model only the first time.
+
+    Backends repeat it for every track, and with --live for every chunk.
+    """
+
+    def __init__(self, sink: EventSink) -> None:
+        self._sink = sink
+        self._seen: set[tuple[str | None, str, str]] = set()
+
+    def emit(self, event: ProgressEvent) -> None:
+        about_track = event.track_id is not None or "track" in dict(event.data)
+        if event.stage == "asr" and event.event == "log" and event.message and not about_track:
+            same = (event.status, event.message, repr(event.data))  # Data may not be hashable.
+            if same in self._seen:
+                return
+            self._seen.add(same)
+        self._sink.emit(event)
 
 
 class StdioSink:

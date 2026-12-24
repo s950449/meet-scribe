@@ -48,6 +48,7 @@ from meetscribe.net import (
     open_url,
     redirect_message,
 )
+from meetscribe.programs import expand_home
 from meetscribe.slack import TARGET_PATTERN, SlackError, post_note, validate_targets
 
 PAYLOAD_VERSION = 1
@@ -74,9 +75,12 @@ def default_outbox(environ: Mapping[str, str] | None = None, home: Path | None =
     env = os.environ if environ is None else environ
     configured = env.get("MEETSCRIBE_OUTBOX", "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return expand_home(configured, "MEETSCRIBE_OUTBOX")
     state = env.get("XDG_STATE_HOME", "").strip()
-    base = Path(state).expanduser() if state else (home or Path.home()) / ".local" / "state"
+    if state:
+        base = expand_home(state, "XDG_STATE_HOME")
+    else:
+        base = (home or Path.home()) / ".local" / "state"
     return base / "meetscribe" / "outbox"
 
 
@@ -214,13 +218,13 @@ def publish_note(
     try:
         send_payload(payload, config)
     except PublishError as exc:
-        directory = outbox or default_outbox()
-        queued = directory / _entry_name(payload, config)
         try:
+            directory = outbox or default_outbox()
+            queued = directory / _entry_name(payload, config)
             make_private_dir(directory)
             with _editing(directory):
                 _write_entry(queued, _entry(payload, config, exc.remaining))
-        except OSError as queue_error:
+        except (OSError, MeetscribeError) as queue_error:
             unsent = f" Not delivered to: {', '.join(exc.remaining)}." if exc.remaining else ""
             raise MeetscribeError(
                 f"{exc}.{unsent} The note was not queued ({queue_error}), "

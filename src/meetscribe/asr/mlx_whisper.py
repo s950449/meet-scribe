@@ -47,7 +47,7 @@ class MlxWhisperAsr:
         on_event: Callable[[ProgressEvent], None] | None = None,
     ) -> list[TranscriptSegment]:
         if self.model_warning and on_event is not None:
-            on_event(log_event("asr", self.model_warning, model=self.repo))
+            on_event(log_event("asr", self.model_warning, status="warning", model=self.repo))
         chosen = language if language is not None else blank_language(self.language)
         source = self.repo
         runner = self._transcribe_fn

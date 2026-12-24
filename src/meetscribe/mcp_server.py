@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,8 @@ from meetscribe.agent import INSTRUCTIONS, agent_payload, save_revision
 from meetscribe.checkpoint import make_private_dir, private_opener
 from meetscribe.errors import MeetscribeError
 from meetscribe.privacy import apply_privacy_defaults
+from meetscribe.programs import expand_home
+from meetscribe.text import is_used_model
 
 # Seconds a worker gets to clean up before its process tree is killed.
 STOP_TIMEOUT = 10.0
@@ -147,7 +150,7 @@ class TranscriptionJobs:
     """One ASR worker at a time; job IDs are scoped to this MCP server session."""
 
     def __init__(self, root: Path, config_path: Path | None = None) -> None:
-        self.root = root.expanduser().resolve()
+        self.root = expand_home(root, "--output-dir or output_dir").resolve()
         self.config_path = config_path
         self.jobs: dict[str, Job] = {}
         self._lock = Lock()
@@ -163,10 +166,10 @@ class TranscriptionJobs:
             raise MeetscribeError(
                 "A transcription is already running or still stopping; wait or cancel it"
             )
-        audio = Path(source).expanduser().resolve()
+        audio = expand_home(source, "source").resolve()
         if not files.exists(audio):
             raise MeetscribeError(f"Audio source not found: {audio}")
-        remote = Path(system).expanduser().resolve() if system else None
+        remote = expand_home(system, "system").resolve() if system else None
         if remote is not None and not files.is_file(remote):
             raise MeetscribeError(f"System audio not found: {remote}")
         job_id = uuid.uuid4().hex
@@ -176,7 +179,7 @@ class TranscriptionJobs:
         # -P and _worker_env keep the current directory off the module search path.
         command = [sys.executable, "-P", "-m", "meetscribe.mcp_server", "--json-events"]
         if self.config_path is not None:
-            command += ["--config", str(self.config_path.expanduser().resolve())]
+            command += ["--config", str(expand_home(self.config_path, "--config").resolve())]
         command += [
             "transcribe",
             str(audio),
@@ -214,6 +217,8 @@ class TranscriptionJobs:
         # Such as a track that was left out: the transcript itself does not say so.
         if code == 0 and (warnings := _warnings(job.directory / "worker.log")):
             result["warnings"] = warnings
+        if code == 0 and (model := _used_model(job.directory / "worker.log")):
+            result["model"] = model
         return result
 
     def source(self, job_id: str) -> Path:
@@ -232,15 +237,30 @@ class TranscriptionJobs:
             self.cancel(job_id)
 
 
-def _warnings(log: Path) -> list[str]:
-    found = []
+def _events(log: Path) -> Iterator[dict[str, Any]]:
     with suppress(OSError), log.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
-            with suppress(ValueError):  # Other programs write to the log too.
+            # Other programs write to the log too. RecursionError: JSON that is nested too deeply.
+            with suppress(ValueError, RecursionError):
                 event = json.loads(line)
-                if isinstance(event, dict) and event.get("status") == "warning":
-                    found.append(str(event.get("message")))
-    return found
+                if isinstance(event, dict):
+                    yield event
+
+
+def _warnings(log: Path) -> list[str]:
+    found = [
+        str(event.get("message")) for event in _events(log) if event.get("status") == "warning"
+    ]
+    return list(dict.fromkeys(found))  # The one about the model comes with each track.
+
+
+def _used_model(log: Path) -> str | None:
+    found = None
+    for event in _events(log):
+        data = event.get("data")
+        if event.get("stage") == "asr" and isinstance(data, dict) and "used_model" in data:
+            found = data["used_model"]
+    return found if is_used_model(found) else None
 
 
 def _spawn(command: list[str], log: IO[bytes], directory: Path) -> Job:
@@ -335,7 +355,8 @@ def create_server(root: Path, config_path: Path | None = None) -> Any:
     def transcription_status(job_id: str) -> dict[str, Any]:
         """Poll ASR status. Completed jobs can be read and polished by the agent.
 
-        Tell the user about any ``warnings``, such as a track without audio.
+        Tell the user about any ``warnings``, such as a track without audio. ``model`` names
+        the ASR model that was really used, which can differ from the configured one.
         """
         return jobs.status(job_id)
 

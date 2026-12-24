@@ -401,7 +401,7 @@ def test_own_model_path_never_reaches_the_hub(
     assert pipelines == [((str(folder),), {})]
 
     assert hub.calls == []
-    recorded = [_asr_model(config, name) for name in ("faster-whisper", "mlx-whisper")]
+    recorded = [_asr_model(config, name)[0] for name in ("faster-whisper", "mlx-whisper")]
     assert [*recorded, _diarization_model(config)] == [str(folder)] * 3
 
     (folder / "openvino_model.xml").write_text("")
@@ -448,6 +448,26 @@ def test_library_log_lines_lose_signed_urls(hub: FakeHub, monkeypatch) -> None:
     assert len(lines) == 2 and "secret" not in "".join(lines)
     assert "https://cdn.example" in lines[0] and "50%" in lines[1]
     assert child.filters == parent.filters == []
+
+
+@pytest.mark.parametrize("name", ["httpx2", "httpcore.http11", "httpcore2.http11"])
+def test_debug_lines_of_the_http_client_lose_signed_urls(
+    hub: FakeHub, monkeypatch, caplog, name: str
+) -> None:
+    logger = logging.getLogger(name)
+    download = hub.snapshot_download
+
+    def noisy(*args: object, **kwargs: object) -> str:
+        if not kwargs.get("local_files_only"):
+            headers = [(b"Location", b"https://cdn.example/f?X-Amz-Signature=secret")]
+            logger.debug(f"receive_response_headers.complete return_value={headers!r}")
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules["huggingface_hub"], "snapshot_download", noisy)
+    with caplog.at_level(logging.DEBUG, logger=name):
+        _fetch(SMALL, [])
+    assert "https://cdn.example" in caplog.text and "secret" not in caplog.text
+    assert logger.filters == []
 
 
 def test_revision_of_the_original_is_not_used_for_a_conversion() -> None:
@@ -504,6 +524,30 @@ def test_pyannote_model_can_be_chosen(
     PyannoteDiarizer().diarize([track])
     assert pipelines == [((str(tmp_path.resolve() / "acme" / "pipeline"),), {})]
     assert hub.calls == []
+
+
+@pytest.mark.parametrize("case", ["no permission", "too long"])
+def test_pyannote_model_stops_if_a_local_one_cannot_be_ruled_out(
+    pipelines: list, tmp_path: Path, monkeypatch, case: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "acme"
+    (folder / "pipeline").mkdir(parents=True)
+    name = "acme/pipeline"
+    if case == "too long":
+        name = "acme/" + "x" * 300
+    elif os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("permissions do not stop this user")
+    else:
+        folder.chmod(0o600)
+    monkeypatch.setenv(pyannote.MODEL_ENV, name)
+    track = AudioTrack("mic", tmp_path / "mic.wav", 16000, 1, 1.0)
+    try:
+        with pytest.raises(MeetscribeError, match=f"Cannot access .*Correct {pyannote.MODEL_ENV}"):
+            PyannoteDiarizer(hf_token="hf_x").diarize([track])
+    finally:
+        folder.chmod(0o700)
+    assert pipelines == []
 
 
 def test_privacy_defaults_keep_the_users_choice(monkeypatch) -> None:

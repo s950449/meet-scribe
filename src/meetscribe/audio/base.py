@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from meetscribe.audio.control import RecordingControl
-from meetscribe.audio.io import NoAudio, cut_off_message, prepare_track
+from meetscribe.audio.io import NoAudio, prepare_track, reading_problems
 from meetscribe.checkpoint import make_private_dir
 from meetscribe.events import stage_event
 from meetscribe.types import AudioTrack, CaptureCapabilities, CaptureResult, ProgressEvent
@@ -66,10 +66,12 @@ def normalize_tracks(
             empty.append((track, exc))
             continue
         tracks.append(prepared)
-        # Only now is it true that the audio in the file is used.
-        if on_event is not None and (problem := cut_off_message(track.path)):
-            on_event(stage_event("normalize", "warning", track_id=track.track_id, message=problem))
         if on_event is not None:
+            # Only now is it true that the audio in the file is used.
+            for problem in reading_problems(track.path, prepared.duration_s):
+                on_event(
+                    stage_event("normalize", "warning", track_id=track.track_id, message=problem)
+                )
             on_event(
                 stage_event(
                     "normalize",

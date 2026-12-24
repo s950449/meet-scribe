@@ -266,7 +266,7 @@ def _faster_whisper(config: AppConfig) -> object:
     )
 
 
-def _model_dir(config: AppConfig) -> Path:
+def asr_model_dir(config: AppConfig) -> Path:
     from meetscribe.asr.models import default_model_dir
 
     if config.asr.model_dir:
@@ -292,7 +292,7 @@ def _openvino(config: AppConfig) -> object:
         fallback_model=config.asr.fallback_model,
         language=config.asr.language,
         device=config.asr.openvino_device or config.asr.device,
-        model_dir=_model_dir(config),
+        model_dir=asr_model_dir(config),
     )
 
 
@@ -303,7 +303,7 @@ def _vulkan(config: AppConfig) -> object:
         model=config.asr.model,
         fallback_model=config.asr.fallback_model,
         language=config.asr.language,
-        model_dir=_model_dir(config),
+        model_dir=asr_model_dir(config),
         whisper_cpp_bin=config.asr.whisper_cpp_bin,
         backend_name="vulkan",
     )
@@ -316,7 +316,7 @@ def _whisper_cpp(config: AppConfig) -> object:
         model=config.asr.model,
         fallback_model=config.asr.fallback_model,
         language=config.asr.language,
-        model_dir=_model_dir(config),
+        model_dir=asr_model_dir(config),
         whisper_cpp_bin=config.asr.whisper_cpp_bin,
         backend_name="whisper.cpp",
     )

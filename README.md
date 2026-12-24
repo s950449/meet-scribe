@@ -74,7 +74,20 @@ Each file may hold up to 24 hours of audio. `MEETSCRIBE_MAX_AUDIO_HOURS` changes
 that, up to 37. Sample rates from 4 kHz to 384 kHz are supported; files that
 ffmpeg decodes are not checked for this. If the temporary directory is too small
 for decoding, set `TMPDIR` to another one. A WAV that is cut off, or whose header
-was never completed, is transcribed as far as it goes, with a warning. If one of two
+was never completed, is transcribed as far as it goes, with a warning. The same goes
+for a cut-off Ogg, FLAC, MP4, Matroska, WMA, or MP3 file if its header, or its missing
+end mark, shows it. There is no such check for other formats (such as AAC, AC-3, AMR,
+AIFF, AU, CAF, W64, RF64, FLV, AVI, and MPEG-TS), for files that were streamed (such as
+WebM from a browser), or for MP3 without a Xing header.
+
+Files that were joined byte by byte are read as far as ffmpeg can, which needs the same
+format, sample rate, and channels in all of them. If a part is left out or read wrongly,
+a warning says so; for Matroska and WebM it always appears, because ffmpeg can skip whole
+parts of them. Only files of the same format are recognized as joined, and joined
+free-format MP3 files are not recognized. Parts of a streamed Ogg or FLAC that do not
+record their length cannot be checked completely. Without ffmpeg, joined Ogg, MP3, and FLAC files are refused.
+
+If one of two
 tracks is empty, the other is transcribed, also with a warning, and its speaker is
 labelled `SPEAKER_00` instead of `Me` or `Remote`; without any audio, the command
 stops with an error.
@@ -131,7 +144,8 @@ input or settings invalidate affected stages and their downstream results.
 Without `--resume`, the command starts fresh. A missing, corrupt, or incompatible
 checkpoint produces an explicit error. Another diarization model or revision, or
 other default model revisions in a new meetscribe version, also repeat the stage
-that uses them. Checkpoints from earlier versions do not name their models: their
+that uses them, and so does a converted OpenVINO or GGML model that you add after a run
+that had to use large-v3-turbo instead. Checkpoints from earlier versions do not name their models: their
 transcripts are reused, and so are their speaker turns unless you chose another
 model than the default. If the LLM gave no usable text for any
 utterance, resuming asks it again.
@@ -261,7 +275,7 @@ Diarization `auto` uses `track` when both mic and system audio are present, and 
 
 The LLM follows the same split. Apple Silicon (macOS arm64) talks to [oMLX](https://github.com/jundot/omlx) at `http://127.0.0.1:8000/v1` and loads MLX weights. Windows and Linux talk to llama.cpp `llama-server` at `http://127.0.0.1:8080/v1` and load Unsloth GGUF. `--llm-provider omlx` or `--llm-provider llama-server` swaps that, and so does `[llm].provider`.
 
-Breeze-ASR-25 is a Transformers Whisper checkpoint. faster-whisper substitutes large-v3-turbo and says so. MLX uses a published conversion. GGML and OpenVINO need the scripts below.
+Breeze-ASR-25 is a Transformers Whisper checkpoint. faster-whisper substitutes large-v3-turbo and says so. MLX uses a published conversion. GGML and OpenVINO need the scripts below. With `openvino`, any other model id uses the exported large-v3-turbo, with a warning; give the path of your own export to use that.
 
 ## Model conversion
 
@@ -781,7 +795,7 @@ ASR 額外套件仍需安裝，例如 Apple Silicon：`uv sync --extra mcp --ext
 | MCP tool | 用途 |
 | --- | --- |
 | `start_transcription(source, system?, title?)` | 啟動本機音檔／錄音目錄的 ASR，立即回傳 job_id |
-| `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄；完成時若有警告（例如某一軌沒有聲音）列在 `warnings` |
+| `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄；完成時若有警告（例如某一軌沒有聲音）列在 `warnings`，並以 `model` 列出實際使用的 ASR 模型（可能與設定的不同；本機模型只列檔案或目錄名稱，各軌不同時逐軌列出，無法得知時省略） |
 | `read_transcript(job_id, offset=0, limit=100)` | 分頁讀取原稿、片段 ID 與 source_revision；limit 最大 500 |
 | `save_agent_revision(job_id, source_revision, edits, summary?)` | 另存 agent 潤飾與摘要結果 |
 | `cancel_transcription(job_id)` | 終止轉錄與其子程序（如 ffmpeg），保留檔案供檢查 |

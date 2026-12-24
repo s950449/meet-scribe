@@ -497,6 +497,7 @@ def test_completed_job_reports_warnings(tmp_path):
     process = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
     warning = {"status": "warning", "message": "system.wav holds no audio."}
     lines = ["not JSON", "[]", json.dumps({"status": "done", "message": "x"}), json.dumps(warning)]
+    lines.append(lines[-1])  # Such as one about the model, which comes with each track.
     (tmp_path / "worker.log").write_text("\n".join(lines), encoding="utf-8")
     jobs = TranscriptionJobs(tmp_path)
     jobs.jobs["done"] = Job(process, tmp_path)
@@ -504,3 +505,20 @@ def test_completed_job_reports_warnings(tmp_path):
     assert jobs.status("done")["warnings"] == ["system.wav holds no audio."]
     (tmp_path / "worker.log").write_text(lines[2], encoding="utf-8")
     assert "warnings" not in jobs.status("done")
+    assert "model" not in jobs.status("done")
+    used = {"event": "log", "stage": "asr", "data": {"used_model": "turbo"}}
+    other = {"event": "log", "stage": "asr", "data": {"model": "/home/me/turbo"}}
+    text = "\n".join([*lines, json.dumps(other), json.dumps(used), json.dumps(other)])
+    (tmp_path / "worker.log").write_text(text, encoding="utf-8")
+    assert jobs.status("done")["model"] == "turbo"
+    (tmp_path / "worker.log").write_text("[" * 200_000 + "\n" + text, encoding="utf-8")
+    assert jobs.status("done")["model"] == "turbo"
+    assert jobs.source("done") == tmp_path / "transcript.json"
+    values = {"mic: a.bin; system: acme/b@v2": True, "mic: unknown; system: b": True}
+    refused = ("", chr(0xD800), "turbo" + chr(0xD800), " /home/alice/m.bin", "/home/alice/m.bin")
+    values |= dict.fromkeys((*refused, "home/alice/m.bin", "file:/home/alice/m.bin"), False)
+    values |= {"u:pw@h.example/v1": False, "mic: /home/alice/m.bin; system: b": False}
+    for value, shown in values.items():  # The last one counts, also when it is not shown.
+        last = json.dumps(used | {"data": {"used_model": value}})
+        (tmp_path / "worker.log").write_text(text + "\n" + last, encoding="utf-8")
+        assert jobs.status("done").get("model") == (value if shown else None)

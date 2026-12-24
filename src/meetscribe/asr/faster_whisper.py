@@ -130,6 +130,8 @@ class FasterWhisperAsr:
         on_event: Callable[[ProgressEvent], None] | None = None,
     ) -> list[TranscriptSegment]:
         if self.model_warning and on_event is not None:
+            # Not a warning by status, on purpose: the default model, Breeze, always causes it, and
+            # the MCP server would report it for every job.
             on_event(log_event("asr", self.model_warning, model=self.model_id))
         if self._model is None:  # Kept: --live calls this for every chunk.
             self._model = _load_model(self.model_id, self.device, self.compute_type, on_event)

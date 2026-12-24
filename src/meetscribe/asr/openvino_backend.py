@@ -83,11 +83,14 @@ class OpenVINOWhisperAsr:
         model_dir = self.model_dir or default_model_dir()
         ir_dir, warning = resolve_openvino_dir(self.requested_model, self.fallback_model, model_dir)
         if warning and on_event is not None:
-            on_event(log_event("asr", warning, model=str(ir_dir)))
+            on_event(log_event("asr", warning, status="warning", model=str(ir_dir)))
         available = (self._device_lister or list_openvino_devices)()
         device, device_warning = select_openvino_device(self.requested_device, available)
         if device_warning and on_event is not None:
-            on_event(log_event("asr", device_warning, device=device))
+            # Only a request that cannot be met is a warning; "auto" may well mean the CPU.
+            automatic = self.requested_device.strip().upper() in {"", "AUTO"}
+            status = None if automatic else "warning"
+            on_event(log_event("asr", device_warning, status=status, device=device))
         if on_event is not None:
             on_event(
                 log_event(

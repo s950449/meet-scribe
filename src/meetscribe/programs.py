@@ -21,7 +21,8 @@ def find_program(name: str) -> str | None:
     """
 
     if not WINDOWS:
-        return shutil.which(name)
+        found = shutil.which(name)
+        return found and os.path.abspath(found)  # PATH can hold a relative directory.
     current = os.path.normcase(os.path.realpath(os.curdir))
     endings = [item for item in os.environ.get("PATHEXT", ".EXE").split(os.pathsep) if item]
     if name.lower().endswith(tuple(item.lower() for item in endings)):
@@ -45,8 +46,12 @@ def user_path(value: str, setting: str) -> Path:
     ``str(Path("./x"))`` is ``x``, which would be looked up on PATH if it were executed.
     """
 
+    return expand_home(value, setting).absolute()
+
+
+def expand_home(value: str | Path, setting: str) -> Path:
     try:
-        return Path(value).expanduser().absolute()
+        return Path(value).expanduser()
     except RuntimeError as exc:
         raise MeetscribeError(f"Path not found: {value} ({exc}). Correct {setting}.") from exc
 
@@ -68,7 +73,7 @@ def find_system_audio(configured: str = "") -> str | None:
 
     configured = configured.strip() or os.environ.get("MEETSCRIBE_SYSTEM_AUDIO_BIN", "").strip()
     if not configured:
-        return shutil.which("meetscribe-system-audio")
+        return find_program("meetscribe-system-audio")
     helper = user_path(configured, "MEETSCRIBE_SYSTEM_AUDIO_BIN")
     if not os.path.isfile(helper):
         raise AudioError(

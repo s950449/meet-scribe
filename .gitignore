@@ -47,7 +47,31 @@ dist/
 build/
 .coverage
 htmlcov/
+
+# Recordings, notes, and transcripts
+/recording/
+/notes/
 *.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.oga
+*.opus
+*.wma
+*.webm
+*.mp4
+*.mkv
+*.mka
+*.mov
+*.aiff
+*.aif
+*.amr
+*.caf
+*.agent.json
+*.agent-*.json
+*.agent-*.md
 .meetscribe-work/
 *.md.work/
 

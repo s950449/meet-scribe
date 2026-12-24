@@ -17,7 +17,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol
 
 from meetscribe import files
@@ -38,7 +38,7 @@ from meetscribe.diarization.base import DiarizationBackend
 from meetscribe.diarization.pyannote import DEFAULT_MODEL, PyannoteDiarizer
 from meetscribe.document import document_to_dict, is_sidecar, load_document
 from meetscribe.errors import AudioError, MeetscribeError
-from meetscribe.events import log_event, stage_event
+from meetscribe.events import OncePerRun, log_event, stage_event
 from meetscribe.fidelity import change_reasons
 from meetscribe.hardware import HardwareInfo, detect_hardware, recommended_diarization
 from meetscribe.hub import model_version
@@ -47,9 +47,10 @@ from meetscribe.llm.polisher import IdentityPolisher
 from meetscribe.llm.summarizer import ExtractiveSummarizer
 from meetscribe.merge import assign_speakers
 from meetscribe.net import display_url
-from meetscribe.registry import Registry, build_registry
+from meetscribe.programs import expand_home
+from meetscribe.registry import Registry, asr_model_dir, build_registry
 from meetscribe.render.markdown import render_markdown
-from meetscribe.text import load_json
+from meetscribe.text import is_model_name, load_json
 from meetscribe.types import (
     AttributedUtterance,
     AudioTrack,
@@ -69,6 +70,10 @@ MARKDOWN_SUFFIXES = (".md", ".markdown")
 _NOTE_LINE = re.compile(
     r"[-*+] \*\*時間\*\*：\d{4}-\d\d-\d\d \d\d:\d\d|### .*（\d+:\d\d:\d\d–\d+:\d\d:\d\d）"
 )
+# These load a converted copy from the model directory.
+FILE_BACKENDS = ("openvino", "vulkan", "whisper.cpp")
+# For these the checkpoint records which model they really loaded.
+KNOWN_MODELS = ("faster-whisper", "mlx-whisper", *FILE_BACKENDS)
 NAME_BYTES = 255  # The usual limit for one file name.
 # Leaves room for the time in front and for endings such as .agent-<digest>.json.
 SLUG_BYTES = 180
@@ -131,7 +136,7 @@ def record_audio(
     run this in a worker thread and pause or stop it through ``control``.
     """
 
-    events = sink or _Null()
+    events = OncePerRun(sink or _Null())
     reg = registry or build_registry()
     hw = hardware or detect_hardware()
     name = reg.resolve_capture(config.capture.backend, hw)
@@ -231,10 +236,10 @@ def run_meeting(
 
     if mic is None:
         raise AudioError("Pass a microphone recording, or a session directory with mic.wav")
-    events = sink or _Null()
+    events = OncePerRun(sink or _Null())
     reg = registry or build_registry()
     hw = hardware or detect_hardware()
-    scratch = (work_dir or default_work_dir(config, mic, output)).expanduser()
+    scratch = expand_home(work_dir or default_work_dir(config, mic, output), "--work-dir")
     captured = FileInput(mic=mic, system=system).record(scratch / "raw")
     if resume and work_dir is None and output is not None:
         earlier = _earlier_work_dir(output)
@@ -270,18 +275,30 @@ def run_meeting(
         used = {track.track_id for track in normalized.tracks}  # Without empty tracks.
         inputs = _inputs([track for track in captured.tracks if track.track_id in used])
         asr_config = _asr_config(config, asr, reg, hw)
-        asr_model = None if asr else _asr_model(config, asr_config["resolved_backend"])
+        backend = asr_config["resolved_backend"]
+        asr_model, model_note = (None, None) if asr else _asr_model(config, backend)
+        used_models: dict[str, str | None] = {}
         segments: list[TranscriptSegment] = []
         for track, source in zip(normalized.tracks, inputs, strict=True):
-            key = _asr_key(source, asr_config)
+            name, key = "asr:" + track.track_id, _asr_key(source, asr_config)
+            saved_model = checkpoint.model(name, key)
+            reused = _reusable_model(saved_model, asr_model, model_note, backend)
+            if reused and asr_model and model_note and Path(reused).name == Path(asr_model).name:
+                events.emit(model_note)  # The backend does not run for a saved transcript.
+            elif saved_model and not asr_model and backend in FILE_BACKENDS and asr is None:
+                _warn_of_substitute(config, saved_model, events)
             segments.extend(
                 checkpoint.stage(
-                    "asr:" + track.track_id,
+                    name,
                     key,
                     partial(_transcribe, config, [track], events, reg, hw, asr),
-                    model=asr_model,
+                    model=reused or asr_model,
                 )
             )
+            if asr is None:
+                known = checkpoint.model(name, key) if backend in KNOWN_MODELS else config.asr.model
+                used_models[track.track_id] = _model_label(known)
+        _emit_used_model(used_models, events)
         diar_key = _diar_key(config, inputs, diarizer)
         turns = checkpoint.stage(
             "diarize",
@@ -393,14 +410,14 @@ def default_work_dir(config: AppConfig, source: Path, output: Path | None) -> Pa
     if output is not None:
         target = _markdown_path(output)
         return target.with_name(target.name + ".work")
-    key = fingerprint(str(source.expanduser().resolve()))[:12]
+    key = fingerprint(str(expand_home(source, "the source").resolve()))[:12]
     stem = _shorten(source.stem, NAME_BYTES - len(key) - 1)
-    return config.output_dir.expanduser() / ".meetscribe-work" / f"{stem}-{key}"
+    return expand_home(config.output_dir, "output_dir") / ".meetscribe-work" / f"{stem}-{key}"
 
 
 def _earlier_work_dir(output: Path) -> Path | None:
     """Earlier versions did not add .md: ``-o weekly.txt`` kept its work in weekly.txt.work."""
-    path = output.expanduser()
+    path = expand_home(output, "--output")
     if not path.suffix or path.suffix.lower() in MARKDOWN_SUFFIXES:
         return None  # Those had today's name.
     return path.with_name(path.name + ".work")
@@ -495,20 +512,79 @@ def summarize_file(
     return _write(document, destination, events)
 
 
-def _asr_model(config: AppConfig, backend: str) -> str | None:
-    """Which weights a Hugging Face backend would load. None if that is not known here."""
+def _asr_model(config: AppConfig, backend: str) -> tuple[str | None, ProgressEvent | None]:
+    """Which weights the backend would load, or None if that is not known here, and its note.
+
+    The note says that they are a substitute, or that a local file has the name of the model.
+    It equals the event of the backend, so that OncePerRun shows only one of them.
+    """
     from meetscribe.asr.faster_whisper import full_model_id, resolve_ct2_model
-    from meetscribe.asr.models import resolve_mlx_repo
+    from meetscribe.asr.models import resolve_ggml_file, resolve_mlx_repo, resolve_openvino_dir
 
     names = (config.asr.model, config.asr.fallback_model)
     try:
         if backend == "faster-whisper":
-            return model_version(full_model_id(resolve_ct2_model(*names)[0]))
+            model, note = resolve_ct2_model(*names)
+            event = log_event("asr", note, model=model) if note else None
+            return model_version(full_model_id(model)), event
         if backend == "mlx-whisper":
-            return model_version(resolve_mlx_repo(*names)[0])
-    except MeetscribeError:  # Loading it reports this, if it is needed at all.
+            model, note = resolve_mlx_repo(*names)
+            event = log_event("asr", note, status="warning", model=model) if note else None
+            return model_version(model), event
+        if backend in FILE_BACKENDS:
+            resolve = resolve_openvino_dir if backend == "openvino" else resolve_ggml_file
+            path, note = resolve(*names, asr_model_dir(config))
+            event = log_event("asr", note, status="warning", model=str(path)) if note else None
+            return str(path.absolute()), event
+    except (MeetscribeError, OSError):  # Loading it reports this, if it is needed at all.
         pass
-    return None
+    return None, None
+
+
+def _reusable_model(
+    saved: str | None, current: str | None, note: ProgressEvent | None, backend: str
+) -> str | None:
+    """The model of a saved transcript, if that need not be made again."""
+    from meetscribe.asr.models import SUBSTITUTE_FILES
+
+    if saved is None or current is None or saved == current:
+        return saved
+    # If the converted copy that was used is gone, its transcript is better than a substitute's.
+    substitute = note is not None and Path(current).name in SUBSTITUTE_FILES
+    return saved if backend in FILE_BACKENDS and substitute else None
+
+
+def _warn_of_substitute(config: AppConfig, saved: str, events: EventSink) -> None:
+    from meetscribe.asr.models import is_substitute
+
+    if is_substitute(saved, config.asr.model, config.asr.fallback_model):
+        name = Path(saved).name
+        message = f"The saved transcript was made with {name}, not with the requested model."
+        events.emit(log_event("asr", message, status="warning", model=name))
+
+
+def _model_label(model: str | None) -> str | None:
+    """The model's name for people and MCP clients, or None if it may hold anything else."""
+    label = (model or "").strip()
+    # A path may be one of a server with another system. PureWindowsPath splits at both slashes.
+    if re.match(r"~|\.{1,2}([/\\]|$)|[/\\]|[A-Za-z]:[/\\]", label):
+        label = PureWindowsPath(label).name
+    return label if is_model_name(label) else None
+
+
+def _emit_used_model(models: Mapping[str, str | None], events: EventSink) -> None:
+    """Say which model made the transcript. The MCP server reads the last ``used_model``.
+
+    It is empty if the model is not known, so that no earlier line in the log can replace it.
+    """
+    names = set(models.values())
+    if not any(names):
+        text = ""
+    elif len(names) == 1:
+        text = str(names.pop())
+    else:
+        text = "; ".join(f"{track}: {name or 'unknown'}" for track, name in models.items())
+    events.emit(log_event("asr", text and f"ASR model: {text}", used_model=text))
 
 
 def _diarization_model(config: AppConfig) -> str | None:
@@ -870,12 +946,12 @@ def _resolve_output(
     if output is not None:
         return _markdown_path(output)
     stamp = started_at.strftime("%Y%m%d-%H%M%S")
-    return config.output_dir.expanduser() / f"{stamp}-{_slug(title)}.md"
+    return expand_home(config.output_dir, "output_dir") / f"{stamp}-{_slug(title)}.md"
 
 
 def _markdown_path(output: Path) -> Path:
     """Add .md to any other name, so that 2026.12.24 and x.json get files of their own."""
-    path = Path(output).expanduser()
+    path = expand_home(output, "--output")
     if path.suffix.lower() in MARKDOWN_SUFFIXES:
         return path
     if path.name in ("", ".."):
