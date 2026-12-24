@@ -22,9 +22,25 @@ Files:
 
 The summary and the full transcript leave the laptop. They pass through n8n
 and end up in Slack. On n8n.cloud they are also stored in n8n's cloud. The
-workflow turns off saving successful executions (`saveDataSuccessExecution:
-none`). Failed runs are still saved so you can debug them; delete them after
-fixing. Confirm that your team's policy allows meeting transcripts on n8n.cloud.
+workflow turns off saving executions, both successful and failed
+(`saveDataSuccessExecution` and `saveDataErrorExecution` are `none`), because a
+saved execution contains the complete transcript. Confirm that your team's policy
+allows meeting transcripts on n8n.cloud.
+
+An import does not change a workflow you imported earlier. In that one, open
+*Workflow settings*, set *Save failed production executions* to *Do not save*,
+replace the Code node's source with the current `format-slack.js`, and delete the
+failed runs under *Executions*.
+
+### Debugging a failed run
+
+A failed run leaves nothing under *Executions*, and meetscribe reports only the
+HTTP status. To see the error:
+
+1. In *Workflow settings*, set *Save failed production executions* to *Save*.
+2. Publish a note without confidential content.
+3. Read the error under *Executions*, delete that execution, and set the option
+   back to *Do not save*.
 
 ## Set up on the team n8n.cloud
 
@@ -54,18 +70,32 @@ fixing. Confirm that your team's policy allows meeting transcripts on n8n.cloud.
    auto = true
    ```
 
-   Keep the token out of the config file and out of the repo:
+   Keep the token out of the config file and out of the repo. Run this in bash, zsh
+   or fish, paste the secret, and press Enter. The input is hidden and stays out of
+   the shell history. An existing file is not overwritten; delete it first to change
+   the token:
 
    ```bash
-   install -m 600 /dev/null ~/.config/meetscribe/publish-token
-   $EDITOR ~/.config/meetscribe/publish-token        # paste the secret
-   echo 'export MEETSCRIBE_PUBLISH_TOKEN="$(cat ~/.config/meetscribe/publish-token)"' >> ~/.bashrc
+   bash -c '
+     set -eu -o noclobber
+     umask 077
+     mkdir -p ~/.config/meetscribe
+     read -rsp "Token: " token; echo
+     printf "%s\n" "${token:?}" > ~/.config/meetscribe/"$1"
+   ' _ publish-token
    ```
+
+   Do not export it from `~/.bashrc`: every program started from the shell would
+   inherit it. Set it for the meetscribe command only, as in the next step.
+   "Token 與金鑰" in `docs/local-setup.md` has a shell function that does this. If
+   you followed an earlier version of this page, remove the `export` line and run
+   `chmod 600` on the token file.
 
 6. **Test** with an existing note:
 
    ```bash
-   uv run --no-sync meetscribe publish ~/Meetings/meeting.md
+   MEETSCRIBE_PUBLISH_TOKEN="$(cat ~/.config/meetscribe/publish-token)" \
+     uv run --no-sync meetscribe publish ~/Meetings/meeting.md
    ```
 
 ## Self-hosted n8n instead

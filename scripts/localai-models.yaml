@@ -18,6 +18,9 @@
     min_p: 0
     repeat_penalty: 1
   template:
+    # Keep this on: it also keeps transcripts out of the log. Without it LocalAI puts
+    # the whole prompt in the request it hands to llama-cpp, and that backend (v4.11.0)
+    # prints the request for every non-streaming call.
     use_tokenizer_template: true
   # meetscribe wants plain answers; LocalAI ignores per-request
   # chat_template_kwargs, so thinking is disabled here.
