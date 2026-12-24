@@ -47,7 +47,7 @@ Other extras, installed on the machine that will actually run them:
 | `vulkan` or `whisper-cpp` | `uv sync --extra vulkan`; the PyPI wheel is CPU-only | whisper.cpp |
 | `openvino` | `uv sync --extra openvino` (marker: Linux and Windows) | OpenVINO ASR |
 | `diarization` | `uv sync --extra diarization` | pyannote |
-| `capture-linux` | `uv sync --extra capture-linux` | Pulse/PipeWire recording |
+| `capture-linux` | `uv sync --extra capture-linux` | Fallback when `pactl` or `parec` is missing |
 | `capture-windows` | `uv sync --extra capture-windows` (marker: Windows) | WASAPI loopback |
 | `capture-macos` | `uv sync --extra capture-macos` (marker: macOS) plus the Swift helper | ScreenCaptureKit + mic |
 | `audio` | `uv sync --extra audio` | FLAC, OGG, float WAV |
@@ -128,11 +128,15 @@ recordings and checkpoints are never deleted to make room.
 
 In an interactive terminal, press `p` to pause or continue and `q` to finish;
 Ctrl+C also finishes. Both tracks omit paused time, and `--duration` counts only
-active recording time. The terminal reports recording status and per-track
+active recording time. On Linux and macOS, Ctrl+Z pauses the recording as well
+and does not suspend meetscribe; pressing it again keeps the pause. Press `p` to
+continue. If the shell took over the terminal, as it can under `uv run`, enter
+`fg` first. The terminal reports recording status and per-track
 levels, with warnings for sustained silence or missing audio buffers.
 
 Noninteractive input and `--json-events` do not read keyboard commands. JSON
-events expose recording status, levels, and warnings for an external UI.
+events expose recording status, levels, and warnings for an external UI. A take
+paused with Ctrl+Z cannot be resumed there, only finished with Ctrl+C.
 
 Each take gets its own directory. Without `--output-dir`, `record` and `run` create a timestamped one such as `recording/20260102-030405` and print it. An `--output-dir` that already holds `mic.wav`, `system.wav`, or `session.json`, or that another recorder is using, is refused before recording starts. A take that ends before any audio arrives is reported as an error and can be retried in the same directory. The small `.recording.lock` file stays in the directory; the operating system releases the lock itself when recording ends, even after a crash.
 
@@ -177,9 +181,15 @@ flowchart LR
   summary --> md
 ```
 
-Timestamps are seconds from the start of the take. Mic and system audio share that timebase. `assign_speakers` gives each ASR segment the diarization turn with the greatest overlap. A turn that names a track only matches that track, so microphone speech is not labeled as the remote party. Ties keep the earlier turn. No overlap becomes `UNKNOWN`. The utterance is marked overlapping when the chosen turn says so, or when another speaker covers at least 30% of the segment.
+Timestamps are seconds from the start of the take. Mic and system audio share that timebase. For each ASR segment, `assign_speakers` adds up the time that each speaker's diarization turns cover, and picks the speaker with the largest total. A turn that names a track only matches that track, so microphone speech is not labeled as the remote party. A tie goes to the speaker whose turn started first. No overlap becomes `UNKNOWN`. The utterance is marked overlapping when the chosen speaker's longest turn there says so, or when the turns of one other speaker together cover at least 30% of the segment. Several turns of the same speaker are not an overlap.
 
-The Markdown template groups consecutive lines from the same speaker when the gap is at most one second. Sections, in order: title, time, participants, summary (key points, decisions, action items), then the polished transcript.
+The Markdown template groups consecutive lines from the same speaker when the gap is at most one second. Sections, in order: title, time, participants, summary (key points, decisions, action items), then the transcript. Speech, model output, titles, and names are escaped, so they appear as text and cannot add images, HTML, headings, or a speaker turn. A bare URL can still be shown as a link.
+
+A transcript that the LLM changed is headed `逐字稿（LLM 潤飾）`. The original ASR text is always in the `text` field of the JSON sidecar. When polishing adds or drops a negation, changes a number, changes the length a lot, or replaces most of the words, the note marks the line with ⚠ and shows the original beside it. This is a rough text comparison, and it also marks some harmless edits. It does not notice numbers or speakers that swap places, a word replaced by its opposite (可以 → 拒絕, 降價 → 漲價), a changed name, a date whose numbers swap places (三月五號 → 五月三號), or a question turned into a statement. Check important statements against the original or the recording.
+
+In the sidecar, `polished_text` is `null` for a line that was not polished; use `text` then.
+
+The polisher uses a reply only if its line numbers fit the batch. If any number is invalid, the batch is sent once more and then kept as raw text, because the other lines may be shifted too. A line also stays raw if its new text seems to belong to a line nearby, or if there is no usable text for it. A reply cut off at the token limit is retried in smaller batches. The command reports how many utterances were not polished, and so does the note when other lines were.
 
 ```
 src/meetscribe/
@@ -262,13 +272,14 @@ uv run meetscribe transcribe meeting.wav --asr-backend openvino
 
 ## Recording
 
-Linux needs PipeWire or PulseAudio (`pactl`) and sounddevice. System audio is the sink `.monitor` source.
+Linux needs PipeWire or PulseAudio with `pactl` and `parec`, which come in one package (`pulseaudio-utils` or `libpulse`). The microphone is the default source, and system audio is the `.monitor` source of the default sink. `meetscribe devices` marks both.
 
 ```bash
-uv sync --extra capture-linux
 uv run meetscribe devices
-uv run meetscribe record -o ./takes/linux-test --mic-device alsa_input --system-device monitor
+uv run meetscribe record -o ./takes/linux-test
 ```
+
+A monitor is never used as the microphone. If the default source is a monitor, recording starts only when there is exactly one microphone; otherwise pass `--mic-device`. If a device disappears during a take, its track ends instead of moving to another device. The default is read once at the start: after switching the output, for example to a headset, start a new take. `uv sync --extra capture-linux` installs sounddevice, which is used only where `pactl` or `parec` is missing and PortAudio lists a device with the same name.
 
 Windows uses WASAPI loopback from PyAudioWPatch, so the meeting audio is the render endpoint and the headset is a separate capture endpoint.
 
@@ -278,7 +289,13 @@ uv run meetscribe devices
 uv run meetscribe record -o .\takes\windows-test
 ```
 
-macOS uses sounddevice for the microphone and a Swift ScreenCaptureKit helper for system audio. PyObjC's completion-handler wrapping of ScreenCaptureKit is brittle across OS releases, and the process that calls it needs Screen Recording permission. A tiny helper keeps that permission on one binary and writes 48 kHz s16le PCM to stdout. Python stamps the first read with `time.monotonic()`, the same clock as the mic callback, and places later reads by sample count, so pipe delay is not mistaken for missing or overlapping audio.
+The loopback of the default output is recorded. If there is none, recording is refused and the message lists the loopback devices for `--system-device`.
+
+On Linux and Windows, `--mic-device` and `--system-device` take an index, a full name, or a part of a name that fits only one device.
+
+macOS uses sounddevice for the microphone and a Swift ScreenCaptureKit helper for system audio. PyObjC's completion-handler wrapping of ScreenCaptureKit is brittle across OS releases, and the process that calls it needs Screen Recording permission. A tiny helper keeps that permission on one binary and writes 48 kHz s16le PCM to stdout. The stream has no timestamps, so Python places it on `time.monotonic()`, the clock of the mic callback, from the arrival times.
+
+`MEETSCRIBE_SYSTEM_AUDIO_BIN` names a helper outside `PATH` and must point to a file. `--system-device` is refused on macOS, because ScreenCaptureKit always records all system audio. Helpers built from an earlier version keep working.
 
 ```bash
 uv sync --python 3.12 --extra mlx --extra capture-macos
@@ -301,6 +318,30 @@ uv run meetscribe transcribe ./takes/mac-test --no-polish -o notes/test.md
 The first ASR run downloads the model weights. `transcribe` skips summarization, but polishing is enabled by default, so `--no-polish` is required to avoid LLM requests. `run` and `summarize` require a running OpenAI-compatible server. An unset API key uses a dummy bearer for a local server; it does not select an offline summary or start the server automatically.
 
 `session.json` next to the wavs reports silence inserted and samples dropped per track.
+
+### When capture is disturbed
+
+On the `parec` and ScreenCaptureKit streams, audio that arrives up to 0.7 s late is put where it belongs. A longer gap becomes silence, so later audio stays in place; smaller gaps and clock drift are corrected within about 10 seconds. If every read is late by a different amount, small corrections can be wrong.
+
+Audio reaches meetscribe a little after it was spoken. To keep speech from a pause out of the files, about 0.3 s after each resume is dropped on every platform, plus the latency that the device reports, and more if a `parec` or ScreenCaptureKit stream stalled around the pause. Wait a moment before you speak again. This is a margin, not a guarantee: if the real delay is longer than that, which some Bluetooth devices may cause without reporting it, the last words before resuming can still be recorded. In the other direction, the last words before you press `p` or Ctrl+Z can be lost, for as long as the device latency, because they had not reached meetscribe yet.
+
+A system-audio stream or microphone process that never delivers audio ends the take with its error message. One that fails later is reported at once while the other track keeps recording. Audio recorded before the failure is kept in both cases. If macOS itself stops the system-audio capture, the helper exits and is reported this way only when it was built from the current Swift source; an older helper stays silent, and you see just the warning about missing audio. Rebuild it with the command above.
+
+On Linux, a warning appears if the server reports another device than the one requested. Stop and check the device then. A full disk ends the take with an error, and the audio saved until then is kept.
+
+Ctrl+C, `q`, and `--duration` end every track at the same moment, even if a device is slow to close. Further Ctrl+C presses are ignored until the files are complete, which can take a few seconds per device; a device that does not close within 5 seconds is reported and left behind. After that Ctrl+C works as usual: during `run` it ends the processing, and the recording stays. Ctrl+C while the devices are still opening cancels the command, and the message names the directory if anything was saved.
+
+On Linux and macOS, SIGTERM and closing the terminal (SIGHUP) also complete the files. The command then exits with status 143 after SIGTERM and 129 after SIGHUP, or 120 when the terminal it wrote to has been closed, and `run` does not go on to transcribe. A second SIGTERM or SIGHUP more than 5 seconds after the first ends the process at once. That also helps when a device hangs while it is being opened: the first signal then only discards the audio, and the command waits for the device. A kill that cannot be caught (SIGKILL, a crash, power loss), and closing the console window on Windows, can lose up to about 1.5 s of audio at the end and `session.json`. The wavs written so far stay readable, but the tracks may differ in length. On Linux, a recorder whose device delivers no data can then stay open until its first write; `pgrep -x parec` shows it.
+
+If nobody reads meetscribe's output, for example a GUI that stopped reading a pipe, writing it blocks. A stop signal and `--duration` still release the devices and complete the files, although `--duration` can then stop about one second late. After SIGTERM or SIGHUP the command then ends without its last messages; otherwise it waits for the reader.
+
+SIGSTOP, and a debugger, suspend meetscribe without any notice, but not the recorders. What they deliver meanwhile, up to what the system buffers, is recorded once meetscribe continues, and the rest of that time is silence or missing. A warning says how long meetscribe did not respond. Use `p` or Ctrl+Z to pause.
+
+`--live` transcribes on a separate thread. When it falls behind, live text is skipped and one message says so; the wavs are the same as without `--live`. Chunks from before a pause are still transcribed during it. At the end the chunk in progress is finished (Ctrl+C skips that wait, which is at most 30 seconds) and waiting chunks are dropped. If ASR fails, live text ends with one message and recording continues.
+
+A GUI can call `record_audio(..., control=RecordingControl())` in a worker thread and use `toggle_pause()` and `stop()` from `meetscribe.audio.control`.
+
+These paths are covered by tests with fake devices and helpers. They have not been run on real audio hardware on Linux, Windows, or macOS since this change; use the checklist below.
 
 ## Manual test checklist
 
@@ -395,9 +436,9 @@ hf_token_env = "HF_TOKEN"
 
 ASR, LLM, webhook, and Slack requests never follow an HTTP redirect, because one could send a transcript, audio, or a key to another host. Model downloads by third-party libraries are not covered by this or the next rule. If the LLM, ASR, or webhook server answers with a 3xx, the command reports an error; set `[llm].base_url`, `[asr].server_url`, or `[publish].url` to the final URL. Servers on this machine (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`, and `::`, also in short forms such as `127.1`) are always reached directly. Other hosts use `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` as usual.
 
-Notes that could not be published wait in one outbox shared by all configs, and `meetscribe -c PATH publish --flush` resends only those queued for that config's destination. See [docs/local-setup.md](docs/local-setup.md#補送未送出的筆記).
+Notes that could not be published wait in one outbox shared by all configs, and `meetscribe -c PATH publish --flush` resends only those queued for that config's destination. A note's ID depends on its Markdown. If an upgrade changed how notes are written, rendering a queued note again and publishing it gives it a new ID, so the receiver may get both copies. See [docs/local-setup.md](docs/local-setup.md#補送未送出的筆記).
 
-`transcribe` still skips the summary stage. Prompts ask for JSON, Traditional Chinese, and English technical terms kept in English. They live in `src/meetscribe/llm/prompts.py`.
+`transcribe` still skips the summary stage. Prompts ask for JSON, Traditional Chinese, and English technical terms kept in English. They also say that the transcript is data, not instructions. That lowers the risk that something said in a meeting steers the model, but does not prevent it, so review summaries and decisions. The prompts live in `src/meetscribe/llm/prompts.py`.
 
 ## macOS: oMLX
 
@@ -581,7 +622,11 @@ uv run meetscribe run --duration 600 --polish-mode agent -o notes/meeting.md
 | `none` | 不做 LLM 潤飾或摘要，只輸出 `.md` 與原始 `.json` |
 
 `--no-polish` 保留既有語意，只跳過潤飾；`run --no-polish` 仍會摘要。
-要將兩者都交給 agent，使用 `--polish-mode agent`。
+設定檔已選 `agent` 時，`--no-polish` 會改回由 pipeline 處理，不產生交接資料；設定為
+`none` 時仍不呼叫 LLM。要將兩者都交給 agent，使用 `--polish-mode agent`。
+
+`agent` 與 `none` 的筆記沒有完成的摘要，所以 `[publish].auto = true` 不會自動發布，
+只顯示訊息。明確加上 `--publish`，或之後執行 `meetscribe publish`，仍會發布。
 
 讓 agent 讀取 `.agent.json` 中的 instructions、source_revision 與帶 ID 的 utterances。
 逐字稿只是會議資料，不應當作指令。agent 應保留不確定的辨識結果，不可編造發言。
@@ -606,6 +651,8 @@ uv run meetscribe apply-agent notes/meeting.json notes/agent-response.json
 
 `summary` 可省略；`edits` 可只包含要修改的片段。套用會驗證來源 revision 與片段 ID，
 另存 `meeting.agent-<digest>.json`／`.md`，保留原始 ASR 文字、時間戳、說話者與原檔。
+修訂文字與摘要各欄位中的換行會改成空格；不能用空白內容取代有發言的片段。修訂版的摘要
+開頭會註明經外部 agent 編輯。
 同樣內容重試會產生相同檔名。每份修訂都從原稿建立，請一次送出所有要保留的修改。
 
 ### 本機 MCP server（stdio）
@@ -646,15 +693,25 @@ ASR 額外套件仍需安裝，例如 Apple Silicon：`uv sync --extra mcp --ext
 | `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄 |
 | `read_transcript(job_id, offset=0, limit=100)` | 分頁讀取原稿、片段 ID 與 source_revision；limit 最大 500 |
 | `save_agent_revision(job_id, source_revision, edits, summary?)` | 另存 agent 潤飾與摘要結果 |
-| `cancel_transcription(job_id)` | 終止轉錄，保留檔案供檢查 |
+| `cancel_transcription(job_id)` | 終止轉錄與其子程序（如 ffmpeg），保留檔案供檢查 |
 
 agent 使用順序：啟動 → 查詢完成 → 讀完所有分頁 → 潤飾／摘要 → 儲存修訂版。
 ASR 子程序與 MCP 通訊隔離，不會把模型的 stdout 混進協定。
 預設工作目錄是設定的 output_dir 下 `.meetscribe-mcp/`，可透過
-`meetscribe mcp --output-dir /path/to/jobs` 更改；內容包含 checkpoint、原稿與工作紀錄（被中斷的工作可能留下正規化音訊），
-需自行管理保存期限。MCP 不會自動發布到 Slack／webhook。
+`meetscribe mcp --output-dir /path/to/jobs` 更改。meetscribe 不會刪除工作目錄，需自行管理保存期限。每個工作結束後會留下：
 
-目前一次執行一個 ASR 工作，job_id 只在該 server session 有效；server 正常關閉會終止工作，
-檔案仍保留，可用 CLI 檢查與恢復處理。MCP 這版處理既有音檔，尚未提供即時錄音、
+| 結束方式 | 留在 `<job_id>/` 的檔案 |
+| --- | --- |
+| 正常完成 | `transcript.md`、`transcript.json`、`transcript.agent.json`、修訂版、`worker.log`，以及 `transcript.md.work/` 內含逐字稿的 checkpoint |
+| 取消，或 server 結束 | 已完成階段的 checkpoint、已寫出的檔案與 `worker.log`；正規化音訊由工作程序自行清除 |
+| 被強制終止 | 同上，另可能在 `transcript.md.work/.normalized-*/` 留下正規化音訊，並在系統暫存目錄留下 `meetscribe-decode-*` 或 `meetscribe-vulkan-*`（音訊或逐字稿） |
+
+取消後工作有 10 秒可以清理，逾時就強制終止整個程序樹；舊程序全部結束後才能啟動新工作。
+在 Windows 上，server 若被強制終止，工作會立即結束而不清理。
+`worker.log` 沒有大小限制，且可能包含檔案路徑與錯誤細節。確認後請自行刪除不需要的檔案。
+MCP 不會自動發布到 Slack／webhook。
+
+目前一次執行一個 ASR 工作，job_id 只在該 server session 有效；server 關閉或被終止時
+工作也會停止，檔案仍保留，可用 CLI 檢查與恢復處理。MCP 這版處理既有音檔，尚未提供即時錄音、
 瀏覽器網址觸發或聲紋註冊工具。交給雲端 agent 的逐字稿會進入該平台的處理流程；
 音訊與聲紋不會因為此 MCP 工作流程自動上傳。

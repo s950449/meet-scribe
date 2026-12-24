@@ -9,10 +9,11 @@ from typing import Any
 
 import numpy as np
 
+from meetscribe.audio.control import PAUSE_MARGIN_SECONDS, RecordingControl
 from meetscribe.audio.devices import AudioDevice, choose_wasapi_devices
 from meetscribe.audio.record import StreamOpener, run_synced_recording
 from meetscribe.audio.sync import ChunkCallback, SyncedWavSession
-from meetscribe.errors import BackendNotInstalled
+from meetscribe.errors import AudioError, BackendNotInstalled
 from meetscribe.types import CaptureCapabilities, CaptureResult, ProgressEvent
 
 
@@ -62,6 +63,7 @@ class WindowsCapture:
         duration_s: float | None = None,
         on_event: Callable[[ProgressEvent], None] | None = None,
         on_chunk: ChunkCallback | None = None,
+        control: RecordingControl | None = None,
     ) -> CaptureResult:
         devices, default_input, default_output = self.list_devices()
         mic, system = choose_wasapi_devices(
@@ -81,13 +83,19 @@ class WindowsCapture:
             chunk_seconds=self.chunk_seconds,
             on_chunk=on_chunk,
             on_event=on_event,
+            control=control,
         )
 
 
 def list_wasapi_devices() -> tuple[list[AudioDevice], str, str]:
-    audio = _pyaudio()
+    pyaudio = _pyaudio()
+    audio = pyaudio.PyAudio()
     try:
-        host = audio.get_host_api_info_by_type(audio.paWASAPI)
+        # paWASAPI belongs to the module. The PyAudio instance does not have it.
+        try:
+            host = audio.get_host_api_info_by_type(pyaudio.paWASAPI)
+        except OSError as exc:
+            raise AudioError(f"WASAPI is not available: {exc}") from exc
         default_input = ""
         default_output = ""
         input_index = host.get("defaultInputDevice")
@@ -138,13 +146,14 @@ def list_wasapi_devices() -> tuple[list[AudioDevice], str, str]:
 
 
 def _pyaudio() -> Any:
+    """Import the module, which holds the constants and the PyAudio class."""
     try:
         import pyaudiowpatch as pyaudio
     except ImportError as exc:
         raise BackendNotInstalled(
             "PyAudioWPatch is not installed. On Windows: uv sync --extra capture-windows"
         ) from exc
-    return pyaudio.PyAudio()
+    return pyaudio
 
 
 def _open_wasapi(
@@ -153,18 +162,15 @@ def _open_wasapi(
     session: SyncedWavSession,
     sample_rate: int,
 ) -> object:
-    try:
-        import pyaudiowpatch as pyaudio
-    except ImportError as exc:
-        raise BackendNotInstalled(
-            "PyAudioWPatch is not installed. On Windows: uv sync --extra capture-windows"
-        ) from exc
+    pyaudio = _pyaudio()
     audio = pyaudio.PyAudio()
     channels = device.channels or 1
     rate = device.sample_rate or sample_rate
 
     class _Stream:
         def __init__(self) -> None:
+            early = PAUSE_MARGIN_SECONDS
+
             def callback(
                 in_data: bytes,
                 frame_count: int,
@@ -178,26 +184,39 @@ def _open_wasapi(
                     pcm = pcm[:usable].reshape(-1, channels).mean(axis=1)
                 samples = pcm.astype(np.float32) / 32768.0
                 host = time.monotonic() - samples.size / rate
-                session.write(track_id, host, samples, rate)
-                return (None, pyaudio.paContinue)
+                session.write(track_id, host, samples, rate, early=early)
+                # Stop the device even if closing another one blocks.
+                return (None, pyaudio.paComplete if session.stopped else pyaudio.paContinue)
 
             self._audio = audio
-            self._stream = audio.open(
-                format=pyaudio.paInt16,
-                channels=channels,
-                rate=rate,
-                input=True,
-                input_device_index=int(device.id),
-                frames_per_buffer=max(1, rate // 10),
-                stream_callback=callback,
-            )
+            try:
+                self._stream = audio.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=int(device.id),
+                    frames_per_buffer=max(1, rate // 10),
+                    stream_callback=callback,
+                )
+            except (OSError, ValueError) as exc:
+                audio.terminate()
+                raise AudioError(f"Could not open {track_id} device {device.name}: {exc}") from exc
+            early += max(0.0, float(self._stream.get_input_latency()))
 
         def start(self) -> None:
-            self._stream.start_stream()
+            try:
+                self._stream.start_stream()
+            except OSError as exc:
+                raise AudioError(f"Could not start {track_id} device {device.name}: {exc}") from exc
 
         def close(self) -> None:
-            self._stream.stop_stream()
-            self._stream.close()
-            self._audio.terminate()
+            try:
+                self._stream.stop_stream()
+            finally:
+                try:
+                    self._stream.close()
+                finally:
+                    self._audio.terminate()
 
     return _Stream()

@@ -15,10 +15,11 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from meetscribe.asr.base import AsrBackend
 from meetscribe.audio.base import normalize_tracks
+from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.file_input import FileInput
 from meetscribe.audio.take import MANIFEST, ensure_unused, listed_tracks, new_recording_dir
 from meetscribe.checkpoint import Checkpoint, atomic_text, file_fingerprint, fingerprint
@@ -27,6 +28,7 @@ from meetscribe.diarization.base import DiarizationBackend
 from meetscribe.document import document_to_dict, load_document
 from meetscribe.errors import AudioError
 from meetscribe.events import log_event, stage_event
+from meetscribe.fidelity import change_reasons
 from meetscribe.hardware import HardwareInfo, detect_hardware, recommended_diarization
 from meetscribe.llm.factory import build_polisher, build_summarizer
 from meetscribe.llm.polisher import IdentityPolisher
@@ -46,7 +48,13 @@ from meetscribe.types import (
     TranscriptSegment,
 )
 
+if TYPE_CHECKING:
+    from meetscribe.audio.live import LiveWorker
+
 PENDING_SUMMARY = "（尚未摘要。執行 meetscribe summarize 以產生摘要。）"
+# Raise this when polishing accepts or stores replies differently, so that --resume polishes
+# and summarizes again instead of reusing the older result.
+POLISH_VERSION = 3
 AGENT_PENDING_SUMMARY = "（等待外部 agent 潤飾與摘要。）"
 NO_SUMMARY = "（未產生摘要。）"
 
@@ -93,11 +101,13 @@ def record_audio(
     sink: EventSink | None = None,
     registry: Registry | None = None,
     hardware: HardwareInfo | None = None,
+    control: RecordingControl | None = None,
 ) -> Path:
     """Record mic and system audio onto one host-clock timeline.
 
     Returns the directory of the take: ``output_dir``, which must not hold an
-    earlier one, or a new timestamped directory under ``recording/``.
+    earlier one, or a new timestamped directory under ``recording/``. A GUI can
+    run this in a worker thread and pause or stop it through ``control``.
     """
 
     events = sink or _Null()
@@ -115,6 +125,8 @@ def record_audio(
         output_dir = new_recording_dir(Path("recording"))
     ensure_unused(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    worker: LiveWorker | None = None
+    live_wait = 30.0
     try:
         events.emit(
             stage_event(
@@ -126,15 +138,15 @@ def record_audio(
                 duration_s=duration_s,
             )
         )
-        on_chunk = None
         if live:
-            from meetscribe.audio.live import make_live_callback
+            from meetscribe.audio.live import LiveWorker, make_live_callback
 
             asr_name = reg.resolve_asr(config.asr.backend, hw)
             asr = reg.create("asr", asr_name, config)
             sample_rate = int(getattr(capture, "sample_rate", config.capture.sample_rate))
-            on_chunk = make_live_callback(
-                asr, language_hint(config.asr.language), events, sample_rate
+            worker = LiveWorker(
+                make_live_callback(asr, language_hint(config.asr.language), events, sample_rate),
+                events,
             )
             events.emit(
                 log_event(
@@ -142,22 +154,30 @@ def record_audio(
                     f"Live transcription with {asr_name} every {config.capture.chunk_seconds:g}s",
                 )
             )
+        # A registered backend written before ``control`` existed still works without it.
+        extra = {} if control is None else {"control": control}
         result = capture.record(  # type: ignore[attr-defined]
             output_dir,
             duration_s=duration_s,
             on_event=events.emit,
-            on_chunk=on_chunk,
+            on_chunk=worker,
+            **extra,
         )
         if not result.tracks:
             raise AudioError(
                 f"Nothing was recorded: no audio arrived for {output_dir}. "
                 "Check the devices with `meetscribe devices` and record again."
             )
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):  # SIGTERM or SIGHUP: there may be little time left.
+            live_wait = 2.0
         if created:
             with suppress(OSError):  # Only an empty directory can be removed this way.
                 output_dir.rmdir()
         raise
+    finally:
+        if worker is not None:
+            worker.close(live_wait)
     events.emit(stage_event("capture", "done", message=f"Saved audio to {output_dir}"))
     return output_dir
 
@@ -277,6 +297,7 @@ def run_meeting(
         llm_config.pop("api_key_env", None)
         polish_key = fingerprint(
             (
+                POLISH_VERSION,
                 inputs,
                 asr_config,
                 diar_key,
@@ -353,6 +374,8 @@ def summarize_file(
 ) -> MeetingResult:
     """Fill in the summary for a transcript JSON sidecar and rewrite Markdown."""
 
+    from meetscribe.agent import REVISION_NOTICE, with_notice
+
     events = sink or _Null()
     destination = output or json_path.with_suffix(".md")
     _protect_manifest(destination)
@@ -370,12 +393,15 @@ def summarize_file(
                 f"at {display_url(config.llm.base_url)}.",
             )
         )
+    agent_revision = document.summary.overview.startswith(REVISION_NOTICE)
     document.summary = chosen.summarize(  # type: ignore[attr-defined]
         document.utterances,
         title=document.title,
         speaker_map=document.speaker_map,
         on_event=events.emit,
     )
+    if agent_revision:
+        document.summary = with_notice(document.summary)
     events.emit(stage_event("summarize", "done", message="Summary ready"))
     return _write(document, destination, events)
 
@@ -477,10 +503,33 @@ def _polish(
                 ),
             )
         )
-    polished = chosen.polish(utterances, on_event=events.emit)
+    polished = tuple(chosen.polish(utterances, on_event=events.emit))
     if not isinstance(chosen, IdentityPolisher):
-        events.emit(stage_event("polish", "done", message="Transcript polished"))
-    return tuple(polished)
+        events.emit(_polish_outcome(polished))
+    return polished
+
+
+def _polish_outcome(polished: Sequence[AttributedUtterance]) -> ProgressEvent:
+    total = len(polished)
+    raw = sum(item.polished_text is None for item in polished)
+    flagged = sum(
+        item.polished_text is not None and bool(change_reasons(item.text, item.polished_text))
+        for item in polished
+    )
+    status, message = "done", "Transcript polished" if polished else "No utterances to polish"
+    if raw and raw == total:
+        status = "skip"
+        message = (
+            f"Nothing was polished: the LLM gave no usable text for {total} utterance(s). "
+            "The note keeps the raw transcript"
+        )
+    elif raw:
+        message = f"Polished {total - raw} of {total} utterances; {raw} kept as raw text"
+    if flagged:
+        message += f"; {flagged} marked in the note because they differ a lot from the raw text"
+    return stage_event(
+        "polish", status, message=message, utterances=total, unpolished=raw, flagged=flagged
+    )
 
 
 def _summarize(

@@ -10,11 +10,14 @@ import ScreenCaptureKit
 ///   swiftc -parse-as-library -O -o ~/.local/bin/meetscribe-system-audio scripts/macos/SystemAudioCapture.swift
 ///
 /// The terminal (or the app that launches this binary) needs Screen Recording permission.
-/// Python stamps each read with the host clock; this process does not write a WAV header.
+/// The output is raw PCM without a header or timestamps. Python infers the clock from when the
+/// bytes arrive (src/meetscribe/audio/pipe.py), so write each buffer at once and add no padding.
 
 final class AudioSink: NSObject, SCStreamOutput, SCStreamDelegate {
     private let output = FileHandle.standardOutput
     private var stream: SCStream?
+    // Serial, so buffers are written in the order they were captured.
+    private let queue = DispatchQueue(label: "meetscribe.system-audio")
 
     func start() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -31,9 +34,15 @@ final class AudioSink: NSObject, SCStreamOutput, SCStreamDelegate {
         config.width = 2
         config.height = 2
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: .global())
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
         self.stream = stream
+    }
+
+    /// macOS ended the capture. Exit, so that meetscribe reports it instead of recording silence.
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        fputs("meetscribe-system-audio: capture stopped: \(error)\n", stderr)
+        exit(1)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

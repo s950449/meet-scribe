@@ -6,11 +6,17 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from meetscribe.errors import LlmError
+from meetscribe.llm.alignment import misplaced_rows
 from meetscribe.llm.budget import chunk_items
-from meetscribe.llm.client import ChatClient, extract_json_object
+from meetscribe.llm.client import ChatClient, LlmTruncated, extract_json_object
 from meetscribe.llm.prompts import POLISH_SYSTEM
+from meetscribe.text import one_line
 from meetscribe.types import AttributedUtterance, ProgressEvent
+
+# A batch whose numbering is wrong is sent once more, then kept as raw text.
+ATTEMPTS = 2
+# A reply that hits the token limit is split in half this many times, into at most 8 parts.
+MAX_SPLITS = 3
 
 
 class OpenAIPolisher:
@@ -26,37 +32,72 @@ class OpenAIPolisher:
         *,
         on_event: Callable[[ProgressEvent], None] | None = None,
     ) -> tuple[AttributedUtterance, ...]:
+        """Return the utterances. ``polished_text`` stays None where the reply was unusable."""
+
         del on_event
-        items = list(utterances)
-        polished = list(items)
-        chunks = chunk_items(items, _render_utterance, self.token_budget)
-        offset = 0
-        for chunk in chunks:
-            raw = self.client.complete(system=POLISH_SYSTEM, user=_payload(chunk))
-            data = extract_json_object(raw)
-            rows = data.get("utterances", [])
-            if not isinstance(rows, list):
-                raise LlmError("Polish response is missing an utterances array")
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                try:
-                    index = int(row["index"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                text = str(row.get("text", "")).strip()
-                absolute = offset + index
-                if text and 0 <= absolute < len(polished):
-                    polished[absolute] = replace(polished[absolute], polished_text=text)
-            offset += len(chunk)
-        return tuple(
-            item if item.polished_text is not None else replace(item, polished_text=item.text)
-            for item in polished
-        )
+        polished: list[AttributedUtterance] = []
+        for chunk in chunk_items(list(utterances), _render_utterance, self.token_budget):
+            texts = self._polish_chunk(chunk, MAX_SPLITS)
+            polished += [
+                replace(item, polished_text=text) for item, text in zip(chunk, texts, strict=True)
+            ]
+        return tuple(polished)
+
+    def _polish_chunk(
+        self, chunk: Sequence[AttributedUtterance], splits: int
+    ) -> Sequence[str | None]:
+        for _ in range(ATTEMPTS):
+            try:
+                reply = self.client.complete(system=POLISH_SYSTEM, user=_payload(chunk))
+            except LlmTruncated:
+                if len(chunk) == 1 or splits == 0:
+                    break
+                half = len(chunk) // 2
+                return [
+                    *self._polish_chunk(chunk[:half], splits - 1),
+                    *self._polish_chunk(chunk[half:], splits - 1),
+                ]
+            texts = _accepted_texts(extract_json_object(reply), chunk)
+            if texts is not None:
+                return texts
+        return [None] * len(chunk)
+
+
+def _accepted_texts(
+    data: dict[str, object], chunk: Sequence[AttributedUtterance]
+) -> list[str | None] | None:
+    """Match the reply to the batch, or return None when its numbering is not reliable.
+
+    One index that is out of range, repeated, or not an integer means that the
+    model did not follow the numbering, so its other lines may belong to someone
+    else too. The whole batch is then refused, as it is when most of its texts seem
+    to belong to other lines. A row that is only missing, has no text, or looks
+    misplaced affects just its own utterance.
+    """
+
+    rows = data.get("utterances")
+    if not isinstance(rows, list):
+        return None
+    texts: list[str | None] = [None] * len(chunk)
+    seen: set[int] = set()
+    for row in rows:
+        index = row.get("index") if isinstance(row, dict) else None
+        if type(index) is not int or not 0 <= index < len(chunk) or index in seen:
+            return None
+        seen.add(index)
+        text = row.get("text")
+        if isinstance(text, str):
+            line = one_line(text)
+            if any(char.isprintable() and not char.isspace() for char in line):
+                texts[index] = line
+    misplaced = misplaced_rows([item.text for item in chunk], texts, first_missing=0 not in seen)
+    if 2 * len(misplaced) > sum(text is not None for text in texts):
+        return None
+    return [None if index in misplaced else text for index, text in enumerate(texts)]
 
 
 class IdentityPolisher:
-    """Copy ASR text through when polishing is turned off."""
+    """Leave the ASR text alone when polishing is turned off."""
 
     name = "identity"
 
@@ -70,7 +111,7 @@ class IdentityPolisher:
         on_event: Callable[[ProgressEvent], None] | None = None,
     ) -> tuple[AttributedUtterance, ...]:
         del on_event
-        return tuple(replace(item, polished_text=item.text) for item in utterances)
+        return tuple(utterances)
 
 
 def _render_utterance(utterance: AttributedUtterance) -> str:

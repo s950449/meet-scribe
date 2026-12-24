@@ -106,6 +106,8 @@ LLM 階段失敗時，修正後用原命令加 `--resume`，不用重做 ASR。
 `meetscribe run` 跑完會依 `[publish]` 設定推送：摘要、重點、決議、待辦當作訊息，
 完整的 `.md` 當作附件。送不出去時存到 `~/.local/state/meetscribe/outbox/`（0600），
 之後用 `meetscribe publish --flush` 補送；部分對象失敗時只補送沒送成功的對象。
+`polish_mode` 為 `agent` 或 `none` 時筆記沒有完成的摘要，`auto = true` 不會自動推送，
+只顯示訊息；要推送請加 `--publish`，或之後執行 `meetscribe publish`。
 詳見下方「補送未送出的筆記」。
 
 ### 直接用 Slack API（`kind = "slack"`）

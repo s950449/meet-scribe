@@ -8,7 +8,6 @@ on loopback for local-only runs.
 
 from __future__ import annotations
 
-import json
 import urllib.error
 import urllib.request
 import uuid
@@ -29,6 +28,8 @@ from meetscribe.net import (
     open_url,
     redirect_message,
 )
+from meetscribe.text import load_json, one_line
+from meetscribe.timestamps import check_seconds
 from meetscribe.types import AsrCapabilities, ProgressEvent, TranscriptSegment
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8080/v1"
@@ -79,7 +80,11 @@ class OpenAIApiWhisperAsr:
         if on_event is not None:
             on_event(log_event("asr", f"POST {display_url(url)}", model=self.model, track=track_id))
         payload = self._poster(url, fields, audio, self.timeout)
-        return parse_verbose_json(payload, track_id, chosen)
+        try:
+            return parse_verbose_json(payload, track_id, chosen)
+        except MeetscribeError as exc:
+            # The server's message can repeat the URL, and with it a password.
+            raise MeetscribeError(mask_url(str(exc), self.server_url)) from None
 
 
 def parse_verbose_json(
@@ -87,14 +92,22 @@ def parse_verbose_json(
     track_id: str,
     language: str | None = None,
 ) -> list[TranscriptSegment]:
+    """Read segments, or the full text. Silence is an empty list or text, not a missing one."""
+
     rows = payload.get("segments")
+    text = payload.get("text")
+    if payload.get("error"):
+        detail = one_line(str(payload["error"]))[:300]
+        raise MeetscribeError(f"ASR server reported an error: {detail}")
+    if not isinstance(rows, list) and not isinstance(text, str):
+        raise MeetscribeError("ASR server returned neither segments nor text")
     segments: list[TranscriptSegment] = []
     if isinstance(rows, list):
         for row in rows:
-            if not isinstance(row, dict):
-                continue
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                raise MeetscribeError("ASR server returned a segment without text")
             built = build_segment(
-                str(row.get("text") or ""),
+                row["text"],
                 _seconds(row.get("start")),
                 _seconds(row.get("end")),
                 track_id,
@@ -102,19 +115,16 @@ def parse_verbose_json(
             )
             if built is not None:
                 segments.append(built)
-    if not segments and str(payload.get("text") or "").strip():
+    if not segments and isinstance(text, str):
         duration = _seconds(payload.get("duration"))
-        built = build_segment(str(payload["text"]), 0.0, duration, track_id, language=language)
+        built = build_segment(text, 0.0, duration, track_id, language=language)
         if built is not None:
             segments.append(built)
     return segments
 
 
 def _seconds(value: object) -> float:
-    try:
-        return max(0.0, float(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0.0
+    return 0.0 if value is None else max(0.0, check_seconds(value))
 
 
 def _post(url: str, fields: dict[str, str], audio: Path, timeout: float) -> dict[str, Any]:
@@ -139,7 +149,7 @@ def _post(url: str, fields: dict[str, str], audio: Path, timeout: float) -> dict
             "Is scripts/start-localai.sh running?"
         ) from exc
     try:
-        payload = json.loads(raw)
+        payload = load_json(raw)
     except ValueError as exc:
         text = mask_url(raw.decode("utf-8", "replace"), server_url)[:200]
         raise MeetscribeError(f"ASR server returned non-JSON: {text}") from exc

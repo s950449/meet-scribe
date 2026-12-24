@@ -89,7 +89,9 @@ chunk_seconds = 5.0
 # kind = "slack": Slack Web API with a bot token (deploy/slack/manifest.yaml).
 # kind = "webhook": POST to a webhook such as the n8n flow in deploy/n8n/.
 kind = "slack"
-auto = false # true: publish at the end of `meetscribe run`
+# true: publish at the end of `meetscribe run`, except with polish_mode agent or none, whose notes
+# have no finished summary; use --publish for those.
+auto = false
 # slack_targets = ["C0123ABCD"] # channel IDs; user IDs (U…) get a DM
 slack_token_env = "SLACK_BOT_TOKEN" # xoxb-… token, from the environment only
 # url = "https://YOUR-TEAM.app.n8n.cloud/webhook/meetscribe" # or MEETSCRIBE_PUBLISH_URL

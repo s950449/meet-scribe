@@ -52,26 +52,69 @@ class SyncedWavSession:
     _pending: dict[str, list[np.ndarray]] = field(default_factory=dict, init=False)
     _pending_count: dict[str, int] = field(default_factory=dict, init=False)
     _emitted: dict[str, int] = field(default_factory=dict, init=False)
+    _finished: bool = field(default=False, init=False)
+    error: AudioError | None = field(default=None, init=False)  # Why nothing more is saved.
 
-    def write(self, track_id: str, host_time: float, samples: np.ndarray, source_rate: int) -> None:
+    @property
+    def stopped(self) -> bool:
+        return self._finished or (self.control is not None and self.control.stopped)
+
+    def write(
+        self,
+        track_id: str,
+        host_time: float,
+        samples: np.ndarray,
+        source_rate: int,
+        *,
+        early: float = 0.0,
+        late: float = 0.0,
+    ) -> None:
+        """Place samples at ``host_time``. See ``RecordingControl.retained`` for early and late."""
+        if self.error is not None:
+            return
+        try:
+            self._write(track_id, host_time, samples, source_rate, early, late)
+        except Exception as exc:  # A full disk, most likely. Audio threads cannot report it.
+            self.error = self._error(exc)
+            raise self.error from exc
+
+    def _error(self, exc: Exception) -> AudioError:
+        return exc if isinstance(exc, AudioError) else AudioError(f"Cannot save audio: {exc}")
+
+    def _write(
+        self,
+        track_id: str,
+        host_time: float,
+        samples: np.ndarray,
+        source_rate: int,
+        early: float,
+        late: float,
+    ) -> None:
         mono = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if source_rate != self.sample_rate:
+        resampled = source_rate != self.sample_rate
+        if resampled:
             mono = resample_linear(mono, source_rate, self.sample_rate)
         if mono.size == 0:
             return
         if self.control is not None:
-            ranges = self.control.retained(host_time, host_time + mono.size / self.sample_rate)
+            ranges = self.control.retained(
+                host_time, host_time + mono.size / self.sample_rate, early=early, late=late
+            )
             for left, right, adjusted in ranges:
                 first = round((left - host_time) * self.sample_rate)
                 last = round((right - host_time) * self.sample_rate)
                 if last > first:
-                    self._write_active(track_id, adjusted, mono[first:last])
+                    self._write_active(track_id, adjusted, mono[first:last], resampled=resampled)
             return
-        self._write_active(track_id, host_time, mono)
+        self._write_active(track_id, host_time, mono, resampled=resampled)
 
-    def _write_active(self, track_id: str, host_time: float, mono: np.ndarray) -> None:
+    def _write_active(
+        self, track_id: str, host_time: float, mono: np.ndarray, *, resampled: bool
+    ) -> None:
         callbacks: list[tuple[str, float, np.ndarray]] = []
         with self._lock:
+            if self._finished:
+                return  # A device that did not close in time.
             peak = float(np.max(np.abs(mono)))
             active = self.control.elapsed() if self.control is not None else host_time
             previous = self._levels.get(track_id, (0.0, active, 0.0))
@@ -81,12 +124,16 @@ class SyncedWavSession:
             origin = self._t0
             stats = self._stats.setdefault(track_id, TrackStats())
             target = round((host_time - origin) * self.sample_rate)
-            if target < 0:
+            if target < 0:  # Captured before the take's first sample.
+                stats.dropped_frames += min(-target, int(mono.size))
+                mono = mono[-target:]
                 target = 0
+                if mono.size == 0:
+                    return
+            if resampled and abs(target - stats.frames) <= 1:
+                target = stats.frames  # Rounding between two rates, not a gap.
             if target > stats.frames:
-                gap = target - stats.frames
-                self._emit_locked(track_id, np.zeros(gap, dtype=np.float32), callbacks)
-                stats.silence_frames += gap
+                self._fill_locked(track_id, target, callbacks)
             elif target < stats.frames:
                 drop = stats.frames - target
                 stats.dropped_frames += min(drop, int(mono.size))
@@ -99,7 +146,8 @@ class SyncedWavSession:
                 try:
                     self.on_chunk(track, start, chunk)
                 except Exception:
-                    # Live transcription must not tear down the recording threads.
+                    # Live text must not tear down the recording threads. The callback
+                    # runs on them, so it must only queue work (see LiveWorker).
                     continue
 
     def reset_monitor(self) -> None:
@@ -144,20 +192,38 @@ class SyncedWavSession:
                 )
         return events
 
+    def _fill_locked(
+        self, track_id: str, target: int, callbacks: list[tuple[str, float, np.ndarray]]
+    ) -> None:
+        """Add silence up to ``target`` in short blocks; a gap can last for hours."""
+        stats = self._stats[track_id]
+        while stats.frames < target:
+            count = min(self.sample_rate, target - stats.frames)
+            self._emit_locked(track_id, np.zeros(count, dtype=np.float32), callbacks)
+            stats.silence_frames += count
+
     def finish(self, started_at: datetime) -> CaptureResult:
+        """Complete the files. On a full disk, keep what is there and set ``error``."""
         with self._lock:
+            self._finished = True
             self._flush_pending_locked()
             target = max(stats.frames for stats in self._stats.values()) if self._stats else 0
-            for track_id, stats in list(self._stats.items()):
-                if stats.frames < target:
-                    gap = target - stats.frames
-                    self._write_locked(track_id, np.zeros(gap, dtype=np.float32))
-                    stats.silence_frames += gap
+            self.on_chunk = None
+            for track_id in list(self._stats):
+                if self.error is None:
+                    try:
+                        self._fill_locked(track_id, target, [])
+                    except Exception as exc:
+                        self.error = self._error(exc)
             tracks = []
             for track_id, stats in self._stats.items():
                 handle = self._handles.get(track_id)
-                if handle is not None:
+                if handle is None:
+                    continue
+                try:
                     handle.close()
+                except Exception as exc:
+                    self.error = self.error or self._error(exc)
                 path = self.output_dir / f"{track_id}.wav"
                 duration = stats.frames / self.sample_rate if self.sample_rate else 0.0
                 tracks.append(
@@ -170,7 +236,10 @@ class SyncedWavSession:
                     )
                 )
             if self._handles:  # Without audio there is no take, and the directory stays usable.
-                self._write_manifest_locked()
+                try:
+                    self._write_manifest_locked()
+                except Exception as exc:
+                    self.error = self.error or self._error(exc)
         order = {"mic": 0, "system": 1}
         tracks.sort(key=lambda track: (order.get(track.track_id, 9), track.track_id))
         return CaptureResult(tracks=tuple(tracks), started_at=started_at)
@@ -199,7 +268,8 @@ class SyncedWavSession:
             chunk = self._take_locked(track_id, chunk_n)
             start = self._emitted.get(track_id, 0) / self.sample_rate
             self._emitted[track_id] = self._emitted.get(track_id, 0) + int(chunk.size)
-            callbacks.append((track_id, start, chunk))
+            if chunk.any():  # Pure silence has no text, and a long gap has many chunks.
+                callbacks.append((track_id, start, chunk))
 
     def _flush_pending_locked(self) -> None:
         # Leftover samples shorter than a chunk are not emitted. The final

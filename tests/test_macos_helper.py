@@ -13,7 +13,7 @@ def test_pipe_delivery_jitter_does_not_cut_or_insert_audio(tmp_path, monkeypatch
     process = SimpleNamespace(stdout=io.BytesIO(samples.tobytes()))
     monkeypatch.setattr("meetscribe.audio.macos.subprocess.Popen", lambda *a, **k: process)
     times = iter([100.1, 100.25, 100.26])
-    monkeypatch.setattr("meetscribe.audio.macos.time.monotonic", lambda: next(times))
+    monkeypatch.setattr("meetscribe.audio.pipe.time.monotonic", lambda: next(times))
     session = SyncedWavSession(output_dir=tmp_path, sample_rate=HELPER_RATE)
     helper = _SystemHelper("helper", session, "system", HELPER_RATE)
     helper._read()

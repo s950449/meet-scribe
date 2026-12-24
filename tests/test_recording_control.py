@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.sync import SyncedWavSession
@@ -36,6 +37,218 @@ def test_duration_excludes_pause_and_stop_is_explicit() -> None:
     assert control.elapsed() == 5.0
     control.stop()
     assert control.stopped
+
+
+def test_stop_from_a_signal_handler_takes_no_lock(monkeypatch) -> None:
+    import signal
+    import threading
+
+    import pytest
+
+    import meetscribe.audio.record as record
+
+    control = RecordingControl()
+    monkeypatch.setattr(threading.Event, "set", lambda self: pytest.fail("an Event has a lock"))
+    # The interrupted code may hold the lock. With a lock in the handler this would hang.
+    with record._stop_on_signals(control) as ended_by, control._lock:
+        signal.raise_signal(signal.SIGINT)
+        assert ended_by() == signal.SIGINT
+        assert control.stopped
+
+
+def test_suspension_is_a_pause_that_only_a_toggle_ends() -> None:
+    now = [0.0]
+    control = RecordingControl(clock=lambda: now[0])
+    now[0] = 2.0
+    with control._lock:  # As in a signal handler that interrupts the lock's holder.
+        control.suspend()
+    now[0] = 5.0
+    control.suspend()  # Again: still paused, from the first one on.
+    assert control.paused and control.elapsed() == 2.0
+    control.toggle_pause()
+    now[0] = 6.0
+    assert not control.paused and control.elapsed() == 3.0
+    control.toggle_pause()
+    control.suspend()  # During an ordinary pause.
+    now[0] = 9.0
+    assert control.paused and control.elapsed() == 3.0
+    control.toggle_pause()
+    assert not control.paused
+    now[0] = 10.0
+    assert control.elapsed() == 4.0
+
+
+def test_suspended_time_is_absent_from_saved_audio(tmp_path: Path) -> None:
+    now = [0.0]
+    control = RecordingControl(clock=lambda: now[0])
+    session = SyncedWavSession(tmp_path, sample_rate=10, control=control)
+    now[0] = 1.0
+    control.suspend()
+    now[0] = 3.0
+    session.write("mic", 0.0, np.ones(30), 10)
+    result = session.finish(datetime.now().astimezone())
+    assert [track.duration_s for track in result.tracks] == [1.0]
+
+
+def test_ctrl_z_is_taken_over_only_during_a_take_and_only_by_default() -> None:
+    import signal
+
+    import pytest
+
+    import meetscribe.audio.record as record
+
+    if not hasattr(signal, "SIGTSTP"):
+        pytest.skip("POSIX job control only")
+    before = signal.getsignal(signal.SIGTSTP)
+    try:
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        control = RecordingControl()
+        with record._stop_on_signals(control) as ended_by:
+            assert callable(signal.getsignal(signal.SIGTSTP))  # Children inherit SIG_IGN.
+            signal.raise_signal(signal.SIGTSTP)
+            assert control.paused and not control.stopped and ended_by() is None
+        assert signal.getsignal(signal.SIGTSTP) is signal.SIG_DFL
+        for own in (signal.SIG_IGN, lambda *_: None):
+            signal.signal(signal.SIGTSTP, own)
+            with record._stop_on_signals(control):
+                assert signal.getsignal(signal.SIGTSTP) is own
+    finally:
+        signal.signal(signal.SIGTSTP, before)
+
+
+def test_a_later_second_sigterm_ends_the_process() -> None:
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    import pytest
+
+    if os.name == "nt":
+        pytest.skip("POSIX signals only")
+    script = """
+import signal
+from types import SimpleNamespace
+import meetscribe.audio.record as record
+now = [0.0]
+record.time = SimpleNamespace(monotonic=lambda: now[0])
+with record._stop_on_signals(record.RecordingControl()):
+    signal.raise_signal(signal.SIGHUP)
+    now[0] = 1.0
+    signal.raise_signal(signal.SIGTERM)  # A logout sends both.
+    print("closing", flush=True)
+    now[0] = 9.0
+    signal.raise_signal(signal.SIGTERM)
+    print("still here", flush=True)
+"""
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert done.returncode == -signal.SIGTERM, done.stderr
+    assert done.stdout == "closing\n"
+
+
+def test_wait_warns_after_the_process_did_not_run(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import meetscribe.audio.record as record
+
+    now = [0.0]
+    control = RecordingControl(clock=lambda: now[0])
+    steps = [0.1, 60.1, 0.1, 0.1]
+
+    class Wake:
+        def wait(self, seconds: float) -> None:
+            now[0] += steps.pop(0)
+            if not steps:
+                control.stop()
+
+    monkeypatch.setattr(record, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(record.threading, "Event", Wake)
+    events = []
+    record._wait(None, control=control, on_event=events.append)
+    warnings = [event.message for event in events if event.status == "warning"]
+    assert len(warnings) == 1 and "did not respond for 60s" in warnings[0]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_wait_warns_when_the_take_ended_while_the_process_did_not_run(monkeypatch, stopped) -> None:
+    from types import SimpleNamespace
+
+    import meetscribe.audio.record as record
+
+    now = [0.0]
+    control = RecordingControl(clock=lambda: now[0])
+    steps = [2.0, 8.0]
+
+    class Wake:
+        def wait(self, seconds: float) -> None:
+            now[0] += steps.pop(0)
+            if stopped and not steps:
+                control.stop()
+
+    monkeypatch.setattr(record, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(record.threading, "Event", Wake)
+    events = []
+    record._wait(4.0, control=control, on_event=events.append)
+    warnings = [event.message for event in events if event.status == "warning"]
+    assert len(warnings) == 1 and "did not respond for 8s" in warnings[0]
+
+
+def test_signals_are_seen_with_many_open_files(tmp_path: Path) -> None:
+    import os
+    import signal
+
+    import meetscribe.audio.record as record
+
+    if os.name == "nt":
+        pytest.skip("POSIX signals only")
+    import fcntl
+    import resource
+
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limits[1] != resource.RLIM_INFINITY and limits[1] < 1200:
+        pytest.skip("the system allows too few open files")
+    control = RecordingControl()
+    session = SyncedWavSession(tmp_path, sample_rate=10, control=control)
+    take = record._Take(control, session, datetime.now().astimezone(), None)
+    take.signals.add(signal.SIGTERM)
+    reader, writer = os.pipe()
+    high = -1
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(limits[0], 1200), limits[1]))
+        high = fcntl.fcntl(reader, fcntl.F_DUPFD, 1100)
+        take.wakeup = high
+        take._read_signals()
+        assert not control.stopped
+        os.write(writer, bytes([signal.SIGTERM]))
+        take._read_signals()
+        assert control.stopped and take.fatal_signal == signal.SIGTERM
+    finally:
+        for descriptor in (reader, writer, high):
+            if descriptor != -1:
+                os.close(descriptor)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+
+def test_long_silence_is_written_in_short_blocks(tmp_path: Path, monkeypatch) -> None:
+    blocks, live = [], []
+    write = SyncedWavSession._write_locked
+
+    def tracked(self, track_id, samples):
+        blocks.append(samples.size)
+        write(self, track_id, samples)
+
+    monkeypatch.setattr(SyncedWavSession, "_write_locked", tracked)
+    session = SyncedWavSession(
+        tmp_path, sample_rate=100, chunk_seconds=1, on_chunk=lambda *chunk: live.append(chunk)
+    )
+    session.write("system", 0.0, np.ones(100), 100)
+    session.write("mic", 0.0, np.ones(100), 100)
+    session.write("mic", 3600.0, np.ones(150), 100)  # A gap while recording.
+    result = session.finish(datetime.now().astimezone())  # The system track ended early.
+    assert max(blocks) <= 150
+    assert {track.duration_s for track in result.tracks} == {3601.5}
+    assert [round(start) for _, start, _ in live] == [0, 0, 3600]
+    assert session.stats()["system"].silence_frames == 3600.5 * 100
 
 
 def test_monitor_warns_once_until_audio_recovers(tmp_path: Path) -> None:
@@ -160,6 +373,36 @@ def test_posix_keyboard_reads_burst_and_restores_terminal(monkeypatch) -> None:
             after[3] &= ~getattr(termios, "PENDIN", 0)
             before[3] &= ~getattr(termios, "PENDIN", 0)
             assert after == before
+        finally:
+            os.close(master)
+
+
+def test_keyboard_leaves_the_terminal_alone_in_the_background(monkeypatch) -> None:
+    import os
+
+    import pytest
+
+    if os.name == "nt":
+        pytest.skip("POSIX terminal only")
+    import pty
+    import termios
+
+    import meetscribe.audio.record as record
+
+    foreground = [os.getpgrp() + 1]
+    monkeypatch.setattr(record.os, "tcgetpgrp", lambda descriptor: foreground[0])
+    master, slave = pty.openpty()
+    with os.fdopen(slave, "r") as terminal:
+        monkeypatch.setattr(record.sys, "stdin", terminal)
+        before = termios.tcgetattr(terminal)
+        try:
+            with record._keyboard(True) as read_key:
+                assert read_key() == ""
+                assert termios.tcgetattr(terminal) == before
+                foreground[0] = os.getpgrp()  # After fg.
+                assert read_key() == ""
+                os.write(master, b"p")
+                assert read_key() == "p"
         finally:
             os.close(master)
 
