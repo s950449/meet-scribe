@@ -20,6 +20,9 @@ import numpy as np
 
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.io import resample_linear
+from meetscribe.audio.take import MANIFEST
+from meetscribe.checkpoint import atomic_text
+from meetscribe.errors import AudioError
 from meetscribe.events import stage_event
 from meetscribe.types import AudioTrack, CaptureResult, ProgressEvent
 
@@ -166,7 +169,8 @@ class SyncedWavSession:
                         duration_s=duration,
                     )
                 )
-            self._write_manifest_locked()
+            if self._handles:  # Without audio there is no take, and the directory stays usable.
+                self._write_manifest_locked()
         order = {"mic": 0, "system": 1}
         tracks.sort(key=lambda track: (order.get(track.track_id, 9), track.track_id))
         return CaptureResult(tracks=tuple(tracks), started_at=started_at)
@@ -227,6 +231,10 @@ class SyncedWavSession:
         if handle is None:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             path = self.output_dir / f"{track_id}.wav"
+            try:
+                path.open("xb").close()  # wave.open would truncate an earlier take.
+            except FileExistsError as exc:
+                raise AudioError(f"Refusing to overwrite {path}") from exc
             # Kept open until finish(); a context manager would close it immediately.
             handle = wave.open(str(path), "wb")  # noqa: SIM115
             handle.setnchannels(1)
@@ -240,7 +248,6 @@ class SyncedWavSession:
         self._stats[track_id].frames += int(samples.size)
 
     def _write_manifest_locked(self) -> None:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "sample_rate": self.sample_rate,
             "tracks": {
@@ -252,5 +259,5 @@ class SyncedWavSession:
                 for track_id, stats in self._stats.items()
             },
         }
-        path = self.output_dir / "session.json"
-        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        # Atomic, so an interrupted take has no manifest rather than half of one.
+        atomic_text(self.output_dir / MANIFEST, json.dumps(payload, indent=2) + "\n")

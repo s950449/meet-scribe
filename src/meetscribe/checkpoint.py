@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 
 from meetscribe import types
 from meetscribe.errors import MeetscribeError
@@ -56,6 +56,27 @@ def atomic_text(path: Path, text: str) -> None:
             os.unlink(temporary)
 
 
+def lock_exclusive(handle: IO[bytes]) -> None:
+    """Lock an open file without waiting. Closing it, or exiting, releases the lock.
+
+    Raises BlockingIOError when another process holds it, or another OSError.
+    """
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.write(b"0")
+        handle.flush()
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:  # EACCES is how Windows reports a held lock.
+            raise BlockingIOError(exc.errno, exc.strerror) from exc
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _encode(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return {
@@ -92,20 +113,13 @@ class Checkpoint:
         directory.mkdir(parents=True, exist_ok=True)
         self._lock = (directory / ".lock").open("a+b")
         try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                self._lock.write(b"0")
-                self._lock.flush()
-                self._lock.seek(0)
-                msvcrt.locking(self._lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self._lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+            lock_exclusive(self._lock)
+        except BlockingIOError as exc:
             self.close()
             raise MeetscribeError(f"Checkpoint directory is already in use: {directory}") from exc
+        except OSError as exc:
+            self.close()
+            raise MeetscribeError(f"Cannot lock checkpoint directory {directory}: {exc}") from exc
         try:
             self._load(resume)
         except BaseException:

@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 
 from meetscribe.config import (
     DEFAULT_LLM_MODEL,
@@ -15,7 +16,8 @@ from meetscribe.config import (
     SamplingProfile,
     is_local_provider,
 )
-from meetscribe.errors import ConfigError
+from meetscribe.errors import ConfigError, LlmError
+from meetscribe.net import display_url, is_redirect, open_url, redirect_message
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,14 +29,21 @@ class ActiveLlm:
 
 
 def fetch_model_ids(base_url: str, api_key: str, *, timeout: float = 2.0) -> list[str] | None:
-    """Return ids from ``GET {base_url}/models``, or None if the server is down."""
+    """Return ids from ``GET {base_url}/models``, or None if the server is down.
+
+    A redirect raises LlmError: the configured URL is wrong, not down.
+    """
 
     url = base_url.rstrip("/") + "/models"
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
+        with open_url(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
+    except urllib.error.HTTPError as exc:
+        if is_redirect(exc.code):
+            raise LlmError(f"LLM server {redirect_message(exc.code, '[llm].base_url')}.") from exc
+        return None
+    except (OSError, HTTPException, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -122,7 +131,12 @@ def select_active_llm(
                 "(or --base-url and --llm-model)."
             )
         placeholders = [
-            value for value in (settings.base_url, settings.model) if "YOUR-" in value.upper()
+            f"{key} ({shown})"
+            for key, value, shown in (
+                ("base_url", settings.base_url, display_url(settings.base_url)),
+                ("model", settings.model, settings.model),
+            )
+            if "YOUR-" in value.upper()
         ]
         if placeholders:
             raise ConfigError(

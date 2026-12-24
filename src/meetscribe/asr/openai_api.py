@@ -13,12 +13,22 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 from meetscribe.asr.common import INITIAL_PROMPT, blank_language, build_segment
 from meetscribe.errors import MeetscribeError
 from meetscribe.events import log_event
+from meetscribe.net import (
+    display_url,
+    error_body,
+    failure_reason,
+    is_redirect,
+    mask_url,
+    open_url,
+    redirect_message,
+)
 from meetscribe.types import AsrCapabilities, ProgressEvent, TranscriptSegment
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8080/v1"
@@ -67,7 +77,7 @@ class OpenAIApiWhisperAsr:
         if chosen:
             fields["language"] = chosen
         if on_event is not None:
-            on_event(log_event("asr", f"POST {url}", model=self.model, track=track_id))
+            on_event(log_event("asr", f"POST {display_url(url)}", model=self.model, track=track_id))
         payload = self._poster(url, fields, audio, self.timeout)
         return parse_verbose_json(payload, track_id, chosen)
 
@@ -109,23 +119,29 @@ def _seconds(value: object) -> float:
 
 def _post(url: str, fields: dict[str, str], audio: Path, timeout: float) -> dict[str, Any]:
     body, content_type = _multipart(fields, audio)
-    request = urllib.request.Request(
-        url, data=body, method="POST", headers={"Content-Type": content_type}
-    )
+    server_url = url.removesuffix("/audio/transcriptions")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        request = urllib.request.Request(
+            url, data=body, method="POST", headers={"Content-Type": content_type}
+        )
+        with open_url(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:500]
+        if is_redirect(exc.code):
+            raise MeetscribeError(
+                f"ASR server {redirect_message(exc.code, '[asr].server_url')}."
+            ) from exc
+        detail = mask_url(error_body(exc), server_url)[:500]
         raise MeetscribeError(f"ASR server returned HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         raise MeetscribeError(
-            f"ASR request to {url} failed: {exc}. Is scripts/start-localai.sh running?"
+            f"ASR request to {display_url(url)} failed: {failure_reason(exc)}. "
+            "Is scripts/start-localai.sh running?"
         ) from exc
     try:
         payload = json.loads(raw)
     except ValueError as exc:
-        text = raw[:200].decode("utf-8", "replace")
+        text = mask_url(raw.decode("utf-8", "replace"), server_url)[:200]
         raise MeetscribeError(f"ASR server returned non-JSON: {text}") from exc
     if not isinstance(payload, dict):
         raise MeetscribeError("ASR server returned an unexpected payload")

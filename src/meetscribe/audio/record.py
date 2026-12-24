@@ -15,6 +15,7 @@ from typing import Any
 from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.devices import AudioDevice
 from meetscribe.audio.sync import ChunkCallback, SyncedWavSession
+from meetscribe.audio.take import claim_recording
 from meetscribe.errors import MeetscribeError
 from meetscribe.events import log_event, stage_event
 from meetscribe.types import CaptureResult, ProgressEvent
@@ -36,48 +37,49 @@ def run_synced_recording(
 ) -> CaptureResult:
     control = control or RecordingControl()
     started_at = datetime.now().astimezone()
-    session = SyncedWavSession(
-        output_dir=output_dir,
-        sample_rate=sample_rate,
-        chunk_seconds=chunk_seconds if on_chunk is not None else 0.0,
-        on_chunk=on_chunk,
-        control=control,
-    )
-    streams: list[object] = []
-    body_error: BaseException | None = None
-    close_error: MeetscribeError | None = None
-    try:
-        for track_id, device in devices:
-            stream = opener(device, track_id, session, sample_rate)
-            streams.append(stream)
-            start = getattr(stream, "start", None)
-            if callable(start):
-                start()
-        control.start_timer()
-        session.reset_monitor()
-        if on_event is not None:
-            names = ", ".join(f"{track}={device.name}" for track, device in devices)
-            on_event(log_event("capture", f"Recording {names}. Ctrl+C stops."))
-        _wait(
-            duration_s,
+    with claim_recording(output_dir):
+        session = SyncedWavSession(
+            output_dir=output_dir,
+            sample_rate=sample_rate,
+            chunk_seconds=chunk_seconds if on_chunk is not None else 0.0,
+            on_chunk=on_chunk,
             control=control,
-            session=session,
-            track_ids=[track for track, _ in devices],
-            on_event=on_event,
         )
-    except BaseException as exc:
-        body_error = exc
-    for stream in streams:
-        close = getattr(stream, "close", None)
-        if not callable(close):
-            continue
+        streams: list[object] = []
+        body_error: BaseException | None = None
+        close_error: MeetscribeError | None = None
         try:
-            close()
-        except MeetscribeError as exc:
-            close_error = close_error or exc
-        except Exception:
-            continue
-    result = session.finish(started_at)
+            for track_id, device in devices:
+                stream = opener(device, track_id, session, sample_rate)
+                streams.append(stream)
+                start = getattr(stream, "start", None)
+                if callable(start):
+                    start()
+            control.start_timer()
+            session.reset_monitor()
+            if on_event is not None:
+                names = ", ".join(f"{track}={device.name}" for track, device in devices)
+                on_event(log_event("capture", f"Recording {names}. Ctrl+C stops."))
+            _wait(
+                duration_s,
+                control=control,
+                session=session,
+                track_ids=[track for track, _ in devices],
+                on_event=on_event,
+            )
+        except BaseException as exc:
+            body_error = exc
+        for stream in streams:
+            close = getattr(stream, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except MeetscribeError as exc:
+                close_error = close_error or exc
+            except Exception:
+                continue
+        result = session.finish(started_at)
     if body_error is not None:
         raise body_error
     if close_error is not None:

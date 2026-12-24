@@ -199,6 +199,8 @@ class AppConfig:
     publish: PublishSettings = field(default_factory=PublishSettings)
     speaker_map: dict[str, str] = field(default_factory=dict)
     output_dir: Path = field(default_factory=Path.cwd)
+    # File named by --config or MEETSCRIBE_CONFIG, for hints that repeat the command.
+    config_path: Path | None = None
 
     def api_key(self, environ: Mapping[str, str] | None = None) -> str | None:
         env = os.environ if environ is None else environ
@@ -278,7 +280,7 @@ def load_config(
     config = _apply_env(config, env)
     if overrides:
         config = apply_overrides(config, overrides)
-    return config
+    return replace(config, config_path=file_path if required else None)
 
 
 def apply_overrides(config: AppConfig, overrides: Mapping[str, object]) -> AppConfig:

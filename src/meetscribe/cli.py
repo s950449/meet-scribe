@@ -16,9 +16,10 @@ from meetscribe.errors import MeetscribeError
 from meetscribe.events import ProgressEvent, StdioSink
 from meetscribe.hardware import detect_hardware, recommended_asr, recommended_capture
 from meetscribe.llm.profiles import select_active_llm
+from meetscribe.net import display_url
 from meetscribe.pipeline import record_audio, run_meeting, summarize_file
 from meetscribe.probe import describe_backend
-from meetscribe.publish import flush_outbox, pending, publish_note
+from meetscribe.publish import count_matching, flush_command, flush_outbox, publish_note
 from meetscribe.registry import build_registry
 
 app = typer.Typer(
@@ -71,9 +72,13 @@ def main(
 def record(
     ctx: typer.Context,
     output_dir: Annotated[
-        Path,
-        typer.Option("--output-dir", "-o", help="Directory for mic.wav and system.wav."),
-    ] = Path("recording"),
+        Path | None,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Directory for this take. Default: a new timestamped one under recording/.",
+        ),
+    ] = None,
     duration: Annotated[
         float | None,
         typer.Option(
@@ -290,7 +295,7 @@ def run(
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Markdown path.")] = None,
     output_dir: Annotated[
         Path | None,
-        typer.Option("--output-dir", help="Recording directory, used when no audio file is given."),
+        typer.Option("--output-dir", help="Directory for a new take. Default: under recording/."),
     ] = None,
     title: Annotated[str | None, typer.Option("--title", help="Meeting title.")] = None,
     duration: Annotated[
@@ -374,9 +379,7 @@ def run(
         )
         mic = source
         if mic is None:
-            directory = output_dir or Path("recording")
-            record_audio(config, directory, duration_s=duration, live=live, sink=sink)
-            mic = directory
+            mic = record_audio(config, output_dir, duration_s=duration, live=live, sink=sink)
         result = run_meeting(
             config,
             mic=mic,
@@ -407,19 +410,33 @@ def publish_command(
         Path | None, typer.Option("--json", help="Sidecar path if it is not beside the note.")
     ] = None,
     flush: Annotated[
-        bool, typer.Option("--flush", help="Resend notes queued while the webhook was down.")
+        bool,
+        typer.Option("--flush", help="Resend queued notes that were meant for this config."),
     ] = False,
+    send_here: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--send-here",
+            help="With --flush, also send this outbox file (name or path) through the current "
+            "config, although its recorded destination is missing or different. Repeatable.",
+        ),
+    ] = None,
 ) -> None:
-    """Send a finished note to the [publish].url webhook (e.g. n8n -> Slack)."""
+    """Send a finished note to Slack or the [publish].url webhook.
+
+    Exits with 1 if the note was not delivered, or if --flush leaves any note queued.
+    """
 
     def action(sink: StdioSink) -> None:
         config = _config(ctx)
+        if send_here and not flush:
+            raise MeetscribeError("Use --send-here together with --flush.")
         if note is None and not flush:
             raise MeetscribeError("Pass a meeting .md file, or --flush to resend queued notes.")
         if note is not None:
             _publish(config, note, sidecar, sink)
         if flush:
-            sent, errors = flush_outbox(config)
+            sent, errors = flush_outbox(config, send_here=send_here or ())
             sink.emit(
                 ProgressEvent(stage="publish", event="log", message=f"Resent {sent} queued note(s)")
             )
@@ -446,19 +463,18 @@ def _publish(
         return
     if outcome.sent:
         sink.emit(ProgressEvent(stage="publish", event="log", message=f"Published {note.name}"))
-        queued = len(pending())
+        queued = count_matching(config)
         if queued:
             sink.emit(
                 ProgressEvent(
                     stage="publish",
                     event="log",
-                    message=f"{queued} older note(s) still queued; run meetscribe publish --flush",
+                    message=f"{queued} older note(s) for this destination still queued; "
+                    f"run {flush_command(config)}",
                 )
             )
         return
-    message = (
-        f"{outcome.error}. Queued at {outcome.queued}; resend with meetscribe publish --flush."
-    )
+    message = f"{outcome.error}. Queued at {outcome.queued}; resend with {flush_command(config)}"
     if strict:
         raise MeetscribeError(message)
     sink.emit(ProgressEvent(stage="publish", event="log", status="warning", message=message))
@@ -533,7 +549,7 @@ def backends(
 def _llm_info(config: AppConfig) -> dict[str, object]:
     info: dict[str, object] = {
         "provider": config.llm.provider,
-        "base_url": config.llm.base_url,
+        "base_url": display_url(config.llm.base_url) if config.llm.base_url else "",
     }
     try:
         active = select_active_llm(config)

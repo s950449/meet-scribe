@@ -127,3 +127,21 @@ def test_apply_agent_cli_roundtrip_and_stale_source(tmp_path):
     stale = runner.invoke(app, ["apply-agent", str(result.json_path), str(response)])
     assert stale.exit_code == 1
     assert "revision changed" in stale.output
+
+
+@pytest.mark.parametrize("mode", ["agent", "none"])
+def test_keep_audio_without_llm_copies_only_current_tracks(tmp_path, mode):
+    mic, system = tmp_path / "mic.wav", tmp_path / "system.wav"
+    _write_silence(mic)
+    _write_silence(system)
+    config = AppConfig()
+    config.llm.polish_mode = mode
+    work = tmp_path / "work"
+    run_meeting(
+        config, mic=mic, system=system, output=tmp_path / "a.md", asr=FakeAsr(), work_dir=work
+    )
+    run_meeting(
+        config, mic=mic, output=tmp_path / "b.md", asr=FakeAsr(), work_dir=work, keep_audio=True
+    )
+    assert [path.name for path in (tmp_path / "b.audio").iterdir()] == ["mic.wav"]
+    assert not list(work.glob(".normalized-*"))
