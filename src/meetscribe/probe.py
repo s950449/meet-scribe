@@ -59,6 +59,15 @@ def whisper_cli_path() -> str | None:
     return shutil.which("whisper-cli")
 
 
+def system_audio_path() -> str | None:
+    """The macOS helper that recording would use. A configured path never falls back to PATH."""
+    configured = os.environ.get("MEETSCRIBE_SYSTEM_AUDIO_BIN", "").strip()
+    if configured:
+        helper = Path(configured).expanduser()
+        return str(helper) if helper.is_file() else None
+    return shutil.which("meetscribe-system-audio")
+
+
 def describe_backend(spec: BackendSpec, hardware: HardwareInfo) -> BackendStatus:
     if not spec.implemented:
         return BackendStatus(
@@ -84,11 +93,10 @@ def describe_backend(spec: BackendSpec, hardware: HardwareInfo) -> BackendStatus
 def _extra_runtime(spec: BackendSpec) -> bool:
     if spec.name in {"vulkan", "whisper.cpp"}:
         return whisper_cli_path() is not None
+    if spec.name == "linux":
+        return shutil.which("pactl") is not None and shutil.which("parec") is not None
     if spec.name == "macos":
-        return (
-            shutil.which("meetscribe-system-audio") is not None
-            or shutil.which("swiftc") is not None
-        )
+        return system_audio_path() is not None or shutil.which("swiftc") is not None
     return False
 
 
@@ -102,13 +110,11 @@ def _is_usable(spec: BackendSpec, hardware: HardwareInfo, dependency: bool) -> b
     if spec.name == "pyannote":
         return module_available("pyannote.audio")
     if spec.name == "linux":
-        return module_available("sounddevice")
+        return dependency
     if spec.name == "windows":
         return module_available("pyaudiowpatch")
     if spec.name == "macos":
-        return (
-            module_available("sounddevice") and shutil.which("meetscribe-system-audio") is not None
-        )
+        return module_available("sounddevice") and system_audio_path() is not None
     if spec.module is None:
         return True
     return dependency
@@ -152,11 +158,13 @@ def _runtime_reason(spec: BackendSpec, hardware: HardwareInfo) -> str:
             return "uv sync --extra diarization"
         return "pyannote importable; set HF_TOKEN and accept speaker-diarization-community-1"
     if spec.name == "linux":
-        if not module_available("sounddevice"):
-            return "uv sync --extra capture-linux"
-        if shutil.which("pactl") is None:
-            return "sounddevice importable; pactl was not found"
-        return "sounddevice importable; pactl found"
+        missing = [name for name in ("pactl", "parec") if shutil.which(name) is None]
+        if not missing:
+            return "pactl and parec found"
+        reason = f"{' and '.join(missing)} not found; install pulseaudio-utils or libpulse"
+        if module_available("sounddevice"):
+            return reason + ". sounddevice works only if PortAudio lists the same devices"
+        return reason
     if spec.name == "windows":
         if not module_available("pyaudiowpatch"):
             return "uv sync --extra capture-windows"
@@ -164,8 +172,10 @@ def _runtime_reason(spec: BackendSpec, hardware: HardwareInfo) -> str:
     if spec.name == "macos":
         if not module_available("sounddevice"):
             return "uv sync --extra capture-macos"
-        if shutil.which("meetscribe-system-audio"):
+        if system_audio_path():
             return "sounddevice and meetscribe-system-audio found"
+        if os.environ.get("MEETSCRIBE_SYSTEM_AUDIO_BIN", "").strip():
+            return "MEETSCRIBE_SYSTEM_AUDIO_BIN is not a file; correct or unset it"
         if shutil.which("swiftc"):
             return "sounddevice found; compile scripts/macos/SystemAudioCapture.swift"
         return "sounddevice found; swiftc is missing, so system audio cannot be built"

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated
 
@@ -11,6 +15,7 @@ import typer
 
 from meetscribe import __version__
 from meetscribe.audio.devices import parse_pactl_short
+from meetscribe.audio.linux import default_pulse_devices
 from meetscribe.config import AppConfig, is_local_provider, load_config, parse_speaker_map
 from meetscribe.errors import MeetscribeError
 from meetscribe.events import ProgressEvent, StdioSink
@@ -94,7 +99,7 @@ def record(
     ] = None,
     system_device: Annotated[
         str | None,
-        typer.Option("--system-device", help="Monitor source or WASAPI loopback name."),
+        typer.Option("--system-device", help="Monitor source or WASAPI loopback, not macOS."),
     ] = None,
     live: Annotated[
         bool,
@@ -291,7 +296,9 @@ def run(
         Path | None,
         typer.Argument(help="Mic audio, or a session directory. Omit to record first."),
     ] = None,
-    system: Annotated[Path | None, typer.Option("--system", help="System-audio file.")] = None,
+    system: Annotated[
+        Path | None, typer.Option("--system", help="System-audio file recorded with SOURCE.")
+    ] = None,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Markdown path.")] = None,
     output_dir: Annotated[
         Path | None,
@@ -359,6 +366,11 @@ def run(
         if resume and source is None:
             raise MeetscribeError(
                 "Pass the original source file or recording directory with --resume."
+            )
+        if system is not None and source is None:
+            raise MeetscribeError(
+                "--system belongs to an existing recording. Pass its microphone file as the "
+                "source, or omit --system to record a new take."
             )
         config = _config(
             ctx,
@@ -594,6 +606,25 @@ def _guard(ctx: typer.Context, action: Callable[[StdioSink], None]) -> None:
     except MeetscribeError as exc:
         sink.emit(ProgressEvent(stage="pipeline", event="error", status="error", message=str(exc)))
         raise typer.Exit(code=1) from exc
+    except (KeyboardInterrupt, SystemExit) as exc:
+        _drop_blocked_output(exc.code if isinstance(exc, SystemExit) else None)
+        raise
+
+
+def _drop_blocked_output(code: object) -> None:
+    """Python flushes its output on exit, which hangs on a pipe that nobody reads.
+
+    ``code`` is set when a signal ended a take, whose files are complete by now.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(OSError, ValueError, AttributeError):
+            descriptor = stream.fileno()
+            if not select.select([], [descriptor], [], 0)[1]:
+                if isinstance(code, int):
+                    os._exit(code)  # A live-text thread may still hold the stream's lock.
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, descriptor)
+                os.close(null)
 
 
 def _format_backends(payload: dict) -> str:
@@ -657,8 +688,8 @@ def _device_report() -> str:
         pactl = shutil.which("pactl")
         if pactl is None:
             lines.append(
-                "  pactl is not installed. Install PipeWire or PulseAudio, "
-                "then uv sync --extra capture-linux."
+                "  pactl is not installed. Install PipeWire or PulseAudio "
+                "with pactl and parec (pulseaudio-utils or libpulse)."
             )
             return "\n".join(lines)
         completed = subprocess.run(
@@ -674,9 +705,18 @@ def _device_report() -> str:
         sources = parse_pactl_short(completed.stdout)
         if not sources:
             lines.append("  No PulseAudio/PipeWire sources.")
+        try:
+            default_source, default_sink = default_pulse_devices()
+        except MeetscribeError as exc:
+            lines.append(f"  {exc}")
+            return "\n".join(lines)
+        defaults = {("mic", default_source), ("monitor", f"{default_sink}.monitor")}
         for source in sources:
-            lines.append(f"  {source.kind:<8} {source.id:>4}  {source.name}")
-        lines.append("  Record with uv sync --extra capture-linux. Ctrl+C stops.")
+            mark = "  (default)" if (source.kind, source.name) in defaults else ""
+            lines.append(f"  {source.kind:<8} {source.id:>4}  {source.name}{mark}")
+        if shutil.which("parec") is None:
+            lines.append("  parec was not found. Install pulseaudio-utils or libpulse to record.")
+        lines.append("  Record with meetscribe record. Ctrl+C stops.")
         return "\n".join(lines)
     if system == "Windows":
         lines.append("  WASAPI devices come from PyAudioWPatch.")

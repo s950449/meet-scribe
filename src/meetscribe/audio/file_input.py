@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.io import probe_wav
 from meetscribe.audio.take import listed_tracks
 from meetscribe.errors import AudioError
@@ -49,8 +50,9 @@ class FileInput:
         duration_s: float | None = None,
         on_event: Callable[[ProgressEvent], None] | None = None,
         on_chunk: Callable[..., None] | None = None,
+        control: RecordingControl | None = None,
     ) -> CaptureResult:
-        del output_dir, duration_s, on_event, on_chunk
+        del output_dir, duration_s, on_event, on_chunk, control
         pairs = self._tracks()
         started = self.started_at or _mtime_or_now(pairs[0][1])
         tracks: list[AudioTrack] = []

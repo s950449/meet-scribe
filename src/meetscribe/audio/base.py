@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.io import prepare_track
 from meetscribe.events import stage_event
 from meetscribe.types import AudioTrack, CaptureCapabilities, CaptureResult, ProgressEvent
@@ -31,8 +32,12 @@ class AudioCapture(Protocol):
         duration_s: float | None = None,
         on_event: Callable[[ProgressEvent], None] | None = None,
         on_chunk: Callable[..., None] | None = None,
+        control: RecordingControl | None = None,
     ) -> CaptureResult:
-        """Capture until ``duration_s`` elapses, or load files for file input."""
+        """Capture until ``duration_s`` elapses, or load files for file input.
+
+        ``control`` lets another thread, such as a GUI's, pause or stop.
+        """
 
 
 def normalize_tracks(

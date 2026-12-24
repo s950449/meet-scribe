@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -65,7 +66,11 @@ def test_backends_human_and_json() -> None:
     assert "Hardware" not in payload.stdout
 
 
-def test_record_uses_platform_stub(tmp_path: Path) -> None:
+def test_record_uses_platform_stub(tmp_path: Path, monkeypatch) -> None:
+    # Without audio tools or libraries every platform must explain what is missing.
+    monkeypatch.setattr("shutil.which", lambda name, **kwargs: None)
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    monkeypatch.setitem(sys.modules, "pyaudiowpatch", None)
     result = runner.invoke(app, ["record", "--output-dir", str(tmp_path / "take")])
     text = result.stdout + getattr(result, "stderr", "")
     assert result.exit_code == 1

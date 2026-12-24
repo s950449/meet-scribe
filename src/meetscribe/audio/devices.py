@@ -14,6 +14,7 @@ class AudioDevice:
     kind: str  # mic | monitor | output | loopback
     sample_rate: int | None = None
     channels: int | None = None
+    api: str = ""  # pulse | portaudio, on Linux where names come from either
 
 
 def parse_pactl_short(text: str) -> list[AudioDevice]:
@@ -30,8 +31,8 @@ def parse_pactl_short(text: str) -> list[AudioDevice]:
         if len(parts) < 2:
             continue
         index, name = parts[0], parts[1]
-        kind = "monitor" if ".monitor" in name else "mic"
-        devices.append(AudioDevice(id=index, name=name, kind=kind))
+        kind = "monitor" if name.endswith(".monitor") else "mic"
+        devices.append(AudioDevice(id=index, name=name, kind=kind, api="pulse"))
     return devices
 
 
@@ -40,22 +41,44 @@ def choose_linux_devices(
     *,
     mic_device: str = "",
     system_device: str = "",
+    default_source: str = "",
+    default_sink: str = "",
 ) -> tuple[AudioDevice, AudioDevice]:
+    """Select the default source and the default sink's monitor, unless named.
+
+    A monitor is never used as the microphone, nor a microphone as system audio.
+    """
     mics = [device for device in sources if device.kind != "monitor"]
     monitors = [device for device in sources if device.kind == "monitor"]
-    mic = _match(mics or sources, mic_device, "microphone")
-    system = _match(monitors, system_device, "system monitor")
-    if system is None:
+    if not monitors:
         raise AudioError(
             "No PulseAudio/PipeWire monitor source was found. "
             "System audio is the sink's `.monitor` source. "
             "Run `pactl list short sources` and pass --system-device, "
             "or start the meeting app so a sink exists."
         )
-    if mic is None:
+    if not mics:
         raise AudioError(
-            "No microphone source was found. Pass --mic-device or check `pactl list short sources`."
+            "No microphone source was found; only monitors of speakers are available. "
+            "Connect or enable a microphone and check `pactl list short sources`."
         )
+    if mic_device:
+        mic = _match(mics, mic_device, "microphone")
+    else:
+        # The default source may be a monitor. Then only an unambiguous microphone will do.
+        named = [device for device in mics if device.name == default_source]
+        mic = _only(named or mics, "microphone", default_source, "--mic-device")
+    if system_device:
+        system = _match(monitors, system_device, "system monitor")
+    else:
+        monitor = f"{default_sink}.monitor"
+        named = [device for device in monitors if device.name == monitor]
+        if default_sink and not named:
+            raise AudioError(
+                f"The default output {default_sink} has no monitor source. "
+                "Pass --system-device. Known: " + ", ".join(device.name for device in monitors)
+            )
+        system = _only(named or monitors, "system monitor", default_sink, "--system-device")
     return mic, system
 
 
@@ -74,61 +97,57 @@ def choose_wasapi_devices(
 
     mics = [device for device in devices if device.kind == "mic"]
     loopbacks = [device for device in devices if device.kind == "loopback"]
-    mic = _pick(mics, mic_device, default_input, "microphone")
-    system: AudioDevice | None
-    if system_device:
-        system = _pick(loopbacks, system_device, "", "WASAPI loopback")
-    elif default_output:
-        named = [device for device in loopbacks if default_output.lower() in device.name.lower()]
-        system = named[0] if named else (loopbacks[0] if loopbacks else None)
-        if system is None:
-            raise AudioError(
-                "No WASAPI loopback device was found. "
-                "Install PyAudioWPatch and check that an output device is active."
-            )
+    for found, label in ((mics, "microphone"), (loopbacks, "WASAPI loopback")):
+        if not found:
+            raise AudioError(f"No {label} was found. Run `meetscribe devices`.")
+    if mic_device:
+        mic = _match(mics, mic_device, "microphone")
     else:
-        system = _pick(loopbacks, "", "", "WASAPI loopback")
+        named = [device for device in mics if device.name == default_input]
+        mic = _only(named or mics, "microphone", default_input, "--mic-device")
+    if system_device:
+        system = _match(loopbacks, system_device, "WASAPI loopback")
+    else:
+        # PyAudioWPatch names the loopback after its output, with a suffix.
+        wanted = default_output.lower()
+        named = [device for device in loopbacks if device.name.lower().startswith(wanted)]
+        exact = [device for device in named if device.name == f"{default_output} [Loopback]"]
+        if default_output and not named:
+            raise AudioError(
+                f"The default output {default_output!r} has no loopback device. "
+                "Pass --system-device. Known: " + ", ".join(device.name for device in loopbacks)
+            )
+        system = _only(exact or named, "WASAPI loopback", default_output, "--system-device")
     return mic, system
 
 
-def _pick(devices: list[AudioDevice], query: str, fallback: str, label: str) -> AudioDevice:
-    if query:
-        matched = _match(devices, query, label)
-        if matched is None:
-            raise AudioError(f"No {label} was found. Run `meetscribe devices`.")
-        return matched
-    if fallback:
-        matched = _find(devices, fallback)
-        if matched is not None:
-            return matched
-    if devices:
+def _only(devices: list[AudioDevice], label: str, default: str, option: str) -> AudioDevice:
+    """Return the one candidate. Picking among several could record the wrong device."""
+    if len(devices) == 1:
         return devices[0]
-    raise AudioError(f"No {label} was found. Run `meetscribe devices`.")
+    reason = f"the default is {default}" if default else "the system reports no default"
+    raise AudioError(
+        f"Cannot tell which {label} to record; {reason}. Pass {option} with one of: "
+        + ", ".join(f"{device.name} ({device.id})" for device in devices)
+    )
 
 
-def _find(devices: list[AudioDevice], query: str) -> AudioDevice | None:
+def _match(devices: list[AudioDevice], query: str, label: str) -> AudioDevice:
+    """Match an id or a full name first, then a part of the name that fits one device."""
     needle = query.lower()
-    for device in devices:
-        if device.id == query or device.name == query:
-            return device
-    for device in devices:
-        if needle in device.name.lower() or needle in device.id.lower():
-            return device
-    return None
-
-
-def _match(devices: list[AudioDevice], query: str, label: str) -> AudioDevice | None:
-    if not devices:
-        return None
-    if not query:
-        return devices[0]
-    needle = query.lower()
-    for device in devices:
-        if device.id == query or device.name == query:
-            return device
-    for device in devices:
-        if needle in device.name.lower() or needle in device.id.lower():
-            return device
+    for matches in (
+        [device for device in devices if device.id == query],
+        [device for device in devices if device.name == query],
+        [device for device in devices if device.name.lower() == needle],
+        [device for device in devices if needle in device.name.lower()],
+    ):
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise AudioError(
+                f"{query!r} matches more than one {label}. Use a full name or an index: "
+                + ", ".join(f"{device.name} ({device.id})" for device in matches)
+            )
     raise AudioError(
         f"No {label} matched {query!r}. Known: " + ", ".join(device.name for device in devices)
     )

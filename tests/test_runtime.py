@@ -312,6 +312,34 @@ def test_live_callback_offsets_segments(tmp_path: Path) -> None:
     stage_event("live", "segment")
 
 
+@pytest.mark.parametrize(
+    ("configured", "on_path", "usable"),
+    [("helper", False, True), ("missing", True, False), ("", True, True), ("", False, False)],
+)
+def test_macos_usability_follows_the_helper_that_recording_uses(
+    tmp_path: Path, monkeypatch, configured: str, on_path: bool, usable: bool
+) -> None:
+    (tmp_path / "helper").write_text("")
+    value = str(tmp_path / configured) if configured else ""
+    monkeypatch.setenv("MEETSCRIBE_SYSTEM_AUDIO_BIN", value)
+    monkeypatch.setattr("meetscribe.probe.module_available", lambda name: True)
+    found = {"meetscribe-system-audio": "/fake/helper"} if on_path else {}
+    monkeypatch.setattr("meetscribe.probe.shutil.which", found.get)
+    hardware = HardwareInfo(
+        system="Darwin",
+        machine="arm64",
+        apple_silicon=True,
+        intel_cpu=False,
+        intel_igpu=False,
+        vulkan_gpu=False,
+    )
+    spec = next(spec for spec in build_registry().list() if spec.name == "macos")
+    status = describe_backend(spec, hardware)
+    assert status.usable is usable
+    if configured == "missing":
+        assert "MEETSCRIBE_SYSTEM_AUDIO_BIN is not a file" in status.reason
+
+
 def test_usability_on_linux_cpu() -> None:
     hardware = HardwareInfo(
         system="Linux",

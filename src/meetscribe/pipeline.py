@@ -15,10 +15,11 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from meetscribe.asr.base import AsrBackend
 from meetscribe.audio.base import normalize_tracks
+from meetscribe.audio.control import RecordingControl
 from meetscribe.audio.file_input import FileInput
 from meetscribe.audio.take import MANIFEST, ensure_unused, listed_tracks, new_recording_dir
 from meetscribe.checkpoint import Checkpoint, atomic_text, file_fingerprint, fingerprint
@@ -45,6 +46,9 @@ from meetscribe.types import (
     SpeakerTurn,
     TranscriptSegment,
 )
+
+if TYPE_CHECKING:
+    from meetscribe.audio.live import LiveWorker
 
 PENDING_SUMMARY = "（尚未摘要。執行 meetscribe summarize 以產生摘要。）"
 AGENT_PENDING_SUMMARY = "（等待外部 agent 潤飾與摘要。）"
@@ -93,11 +97,13 @@ def record_audio(
     sink: EventSink | None = None,
     registry: Registry | None = None,
     hardware: HardwareInfo | None = None,
+    control: RecordingControl | None = None,
 ) -> Path:
     """Record mic and system audio onto one host-clock timeline.
 
     Returns the directory of the take: ``output_dir``, which must not hold an
-    earlier one, or a new timestamped directory under ``recording/``.
+    earlier one, or a new timestamped directory under ``recording/``. A GUI can
+    run this in a worker thread and pause or stop it through ``control``.
     """
 
     events = sink or _Null()
@@ -115,6 +121,8 @@ def record_audio(
         output_dir = new_recording_dir(Path("recording"))
     ensure_unused(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    worker: LiveWorker | None = None
+    live_wait = 30.0
     try:
         events.emit(
             stage_event(
@@ -126,15 +134,15 @@ def record_audio(
                 duration_s=duration_s,
             )
         )
-        on_chunk = None
         if live:
-            from meetscribe.audio.live import make_live_callback
+            from meetscribe.audio.live import LiveWorker, make_live_callback
 
             asr_name = reg.resolve_asr(config.asr.backend, hw)
             asr = reg.create("asr", asr_name, config)
             sample_rate = int(getattr(capture, "sample_rate", config.capture.sample_rate))
-            on_chunk = make_live_callback(
-                asr, language_hint(config.asr.language), events, sample_rate
+            worker = LiveWorker(
+                make_live_callback(asr, language_hint(config.asr.language), events, sample_rate),
+                events,
             )
             events.emit(
                 log_event(
@@ -142,22 +150,30 @@ def record_audio(
                     f"Live transcription with {asr_name} every {config.capture.chunk_seconds:g}s",
                 )
             )
+        # A registered backend written before ``control`` existed still works without it.
+        extra = {} if control is None else {"control": control}
         result = capture.record(  # type: ignore[attr-defined]
             output_dir,
             duration_s=duration_s,
             on_event=events.emit,
-            on_chunk=on_chunk,
+            on_chunk=worker,
+            **extra,
         )
         if not result.tracks:
             raise AudioError(
                 f"Nothing was recorded: no audio arrived for {output_dir}. "
                 "Check the devices with `meetscribe devices` and record again."
             )
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):  # SIGTERM or SIGHUP: there may be little time left.
+            live_wait = 2.0
         if created:
             with suppress(OSError):  # Only an empty directory can be removed this way.
                 output_dir.rmdir()
         raise
+    finally:
+        if worker is not None:
+            worker.close(live_wait)
     events.emit(stage_event("capture", "done", message=f"Saved audio to {output_dir}"))
     return output_dir
 
