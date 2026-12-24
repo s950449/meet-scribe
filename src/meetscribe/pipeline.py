@@ -47,6 +47,12 @@ from meetscribe.types import (
 )
 
 PENDING_SUMMARY = "（尚未摘要。執行 meetscribe summarize 以產生摘要。）"
+AGENT_PENDING_SUMMARY = "（等待外部 agent 潤飾與摘要。）"
+NO_SUMMARY = "（未產生摘要。）"
+
+
+def _pending_overview(polish_mode: str) -> str:
+    return {"agent": AGENT_PENDING_SUMMARY, "none": NO_SUMMARY}.get(polish_mode, PENDING_SUMMARY)
 
 
 class _Polisher(Protocol):
@@ -238,7 +244,7 @@ def run_meeting(
         document = MeetingDocument(
             title=meeting_title,
             started_at=captured.started_at,
-            summary=MeetingSummary(overview=PENDING_SUMMARY),
+            summary=MeetingSummary(overview=_pending_overview(config.llm.polish_mode)),
             utterances=tuple(utterances),
             speaker_map=dict(config.speaker_map),
         )
@@ -251,6 +257,21 @@ def run_meeting(
         ):
             raise AudioError("Output would overwrite source audio. Choose another --output.")
         _protect_manifest(destination, mic)
+        if config.llm.polish_mode in {"agent", "none"}:
+            result = _write(document, destination, events)
+            if config.llm.polish_mode == "agent":
+                from meetscribe.agent import agent_payload
+
+                handoff = result.json_path.with_suffix(".agent.json")
+                atomic_text(
+                    handoff,
+                    json.dumps(agent_payload(result.json_path), ensure_ascii=False, indent=2)
+                    + "\n",
+                )
+                events.emit(log_event("agent", f"Agent handoff: {handoff}", handoff=str(handoff)))
+            if keep_audio:
+                _keep_audio(normalized.tracks, scratch, result.markdown_path)
+            return result
         _write(document, destination, events)
         llm_config = asdict(config.llm)
         llm_config.pop("api_key_env", None)
