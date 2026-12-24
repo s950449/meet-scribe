@@ -74,8 +74,8 @@ meetscribe transcribe mic.wav --system system.wav --title "支付週會" -o note
 meetscribe summarize notes/weekly.json
 meetscribe run mic.wav --system system.wav --speaker Me=林可安 --speaker Remote=客戶
 meetscribe devices
-meetscribe record --output-dir ./recording --duration 60
-meetscribe record --live --chunk-seconds 5 --output-dir ./recording
+meetscribe record --duration 60
+meetscribe record --live --chunk-seconds 5 --output-dir ./takes/weekly
 meetscribe run --live --duration 120 --title "支付週會" -o notes/weekly.md
 meetscribe --json-events run mic.wav -o notes/weekly.md
 ```
@@ -101,13 +101,25 @@ checkpoint produces an explicit error.
 
 With `-o notes/meeting.md`, the default work directory is
 `notes/meeting.md.work`; otherwise it is under the configured output directory's
-`.meetscribe-work/`, keyed by the source path. Work directories retain audio and
+`.meetscribe-work/`, keyed by the source path. Work directories retain
 transcripts after success or failure; remove them when you no longer need to
 resume. They do not store API keys or Hugging Face tokens. For a recording made
-by `run`, pass the saved recording directory as the source when resuming, so a
-new recording does not overwrite the original.
+by `run`, pass the saved recording directory as the source when resuming. `run`
+prints that directory when recording starts and ends, and again with the work
+directory if processing fails:
 
-`--keep-audio` also copies normalized WAVs beside the note into `<name>.audio/`.
+```bash
+meetscribe run recording/20260102-030405 -o notes/weekly.md --work-dir notes/weekly.md.work --resume
+```
+
+Normalized audio is written to a new private `.normalized-*` directory inside
+the work directory and removed when the run ends; resuming makes it again from
+the source. A killed run can leave that directory behind, and earlier versions
+kept their copies in `audio/`. meetscribe does not touch either afterwards,
+because it cannot tell its copies from files you put there. Delete them yourself
+once you have checked them.
+
+`--keep-audio` also copies this run's normalized WAVs beside the note into `<name>.audio/`.
 It refuses an existing destination or a destination that overlaps the work
 directory. Choose a new `--output` path to preserve another copy; existing
 recordings and checkpoints are never deleted to make room.
@@ -121,6 +133,12 @@ levels, with warnings for sustained silence or missing audio buffers.
 
 Noninteractive input and `--json-events` do not read keyboard commands. JSON
 events expose recording status, levels, and warnings for an external UI.
+
+Each take gets its own directory. Without `--output-dir`, `record` and `run` create a timestamped one such as `recording/20260102-030405` and print it. An `--output-dir` that already holds `mic.wav`, `system.wav`, or `session.json`, or that another recorder is using, is refused before recording starts. A take that ends before any audio arrives is reported as an error and can be retried in the same directory. The small `.recording.lock` file stays in the directory; the operating system releases the lock itself when recording ends, even after a crash.
+
+After upgrading: earlier versions recorded directly into `recording/`. `meetscribe transcribe ./recording` still reads that old take, not the newest one, so pass the timestamped directory that `record` printed.
+
+When a directory is the source, `session.json` decides which tracks are used, and a listed track that is missing is an error. A directory without `session.json` uses `mic.wav` and, if present, `system.wav`. A note whose Markdown or JSON sidecar would replace a recording's `session.json`, such as `-o take/session.md`, is refused.
 
 Recording writes `mic.wav`, `system.wav`, and `session.json`. The JSON counts silence inserted and samples dropped while the two device clocks were pulled onto `time.monotonic()`. Both files are padded to the same length. Capture is 48 kHz; the pipeline resamples to 16 kHz before ASR.
 
@@ -249,7 +267,7 @@ Linux needs PipeWire or PulseAudio (`pactl`) and sounddevice. System audio is th
 ```bash
 uv sync --extra capture-linux
 uv run meetscribe devices
-uv run meetscribe record -o ./recording --mic-device alsa_input --system-device monitor
+uv run meetscribe record -o ./takes/linux-test --mic-device alsa_input --system-device monitor
 ```
 
 Windows uses WASAPI loopback from PyAudioWPatch, so the meeting audio is the render endpoint and the headset is a separate capture endpoint.
@@ -257,7 +275,7 @@ Windows uses WASAPI loopback from PyAudioWPatch, so the meeting audio is the ren
 ```bash
 uv sync --extra capture-windows
 uv run meetscribe devices
-uv run meetscribe record -o .\recording
+uv run meetscribe record -o .\takes\windows-test
 ```
 
 macOS uses sounddevice for the microphone and a Swift ScreenCaptureKit helper for system audio. PyObjC's completion-handler wrapping of ScreenCaptureKit is brittle across OS releases, and the process that calls it needs Screen Recording permission. A tiny helper keeps that permission on one binary and writes 48 kHz s16le PCM to stdout. Python stamps each read with `time.monotonic()`, the same clock as the mic callback, and the sync session absorbs the few milliseconds of pipe delay the same way it absorbs device drift.
@@ -269,7 +287,7 @@ swiftc -parse-as-library -O -o ~/.local/bin/meetscribe-system-audio scripts/maco
 export PATH="$HOME/.local/bin:$PATH"
 # System Settings → Privacy & Security → allow the terminal microphone and screen/system-audio recording access
 uv run meetscribe backends
-uv run meetscribe record -o ./recording
+uv run meetscribe record -o ./takes/mac-test
 ```
 
 The install command above targets Apple Silicon. On an Intel Mac, replace `--extra mlx` with `--extra faster-whisper`. Keep the selected extras when running `uv sync` again. Add the PATH export to `~/.zshrc` to make the helper discoverable in future shells.
@@ -277,7 +295,7 @@ The install command above targets Apple Silicon. On an Intel Mac, replace `--ext
 Before starting an LLM server, verify transcription with:
 
 ```bash
-uv run meetscribe transcribe ./recording --no-polish -o notes/test.md
+uv run meetscribe transcribe ./takes/mac-test --no-polish -o notes/test.md
 ```
 
 The first ASR run downloads the model weights. `transcribe` skips summarization, but polishing is enabled by default, so `--no-polish` is required to avoid LLM requests. `run` and `summarize` require a running OpenAI-compatible server. An unset API key uses a dummy bearer for a local server; it does not select an offline summary or start the server automatically.
@@ -374,6 +392,10 @@ hf_token_env = "HF_TOKEN"
 ```
 
 `OPENAI_BASE_URL` still overrides `base_url` when you point at another OpenAI-compatible server (LM Studio, vLLM, or `https://api.openai.com/v1`). Set `OPENAI_API_KEY` for those servers. llama-server does not check a key. oMLX on the default loopback bind can run without one; if you set `--api-key` or `OMLX_API_KEY`, put that value in `OPENAI_API_KEY`. When the variable is unset the client sends the dummy bearer `llama-server`. In single-model mode llama-server also ignores the `model` field. oMLX's API id is the model directory's leaf name (or an admin alias), not the Hugging Face repo id: `gemma-4-12B-it-4bit` and `Qwen3.5-9B-MLX-4bit`. Setting `base_url` to exactly `http://127.0.0.1:8080/v1` or `http://127.0.0.1:8000/v1` also selects that provider when `provider` is omitted. `context_tokens` should be less than or equal to the server context. Transcripts that would exceed that budget, minus `reserve_tokens` and the system prompt, are polished and summarized in chunks, then the partial summaries are merged. Sampling comes from `[llm.profiles."<model>"]`. meetscribe asks `GET /v1/models`. One listed id is used as the server alias. Several listed ids (oMLX) are matched to the configured leaf or repo id, and an unrelated first entry is ignored. If the server is down or the list does not match, the configured model is sent. `--llm-model` skips that lookup and must be an id the server accepts. A sampling key written directly under `[llm]` replaces that one field from the profile. `--llm-provider` switches oMLX and llama-server, and retargets `base_url` and the default model ids unless you also set those.
+
+ASR, LLM, webhook, and Slack requests never follow an HTTP redirect, because one could send a transcript, audio, or a key to another host. Model downloads by third-party libraries are not covered by this or the next rule. If the LLM, ASR, or webhook server answers with a 3xx, the command reports an error; set `[llm].base_url`, `[asr].server_url`, or `[publish].url` to the final URL. Servers on this machine (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`, and `::`, also in short forms such as `127.1`) are always reached directly. Other hosts use `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` as usual.
+
+Notes that could not be published wait in one outbox shared by all configs, and `meetscribe -c PATH publish --flush` resends only those queued for that config's destination. See [docs/local-setup.md](docs/local-setup.md#補送未送出的筆記).
 
 `transcribe` still skips the summary stage. Prompts ask for JSON, Traditional Chinese, and English technical terms kept in English. They live in `src/meetscribe/llm/prompts.py`.
 

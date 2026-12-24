@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import Any, Protocol
 from meetscribe.asr.base import AsrBackend
 from meetscribe.audio.base import normalize_tracks
 from meetscribe.audio.file_input import FileInput
+from meetscribe.audio.take import MANIFEST, ensure_unused, listed_tracks, new_recording_dir
 from meetscribe.checkpoint import Checkpoint, atomic_text, file_fingerprint, fingerprint
 from meetscribe.config import AppConfig, language_hint
 from meetscribe.diarization.base import DiarizationBackend
@@ -29,6 +32,7 @@ from meetscribe.llm.factory import build_polisher, build_summarizer
 from meetscribe.llm.polisher import IdentityPolisher
 from meetscribe.llm.summarizer import ExtractiveSummarizer
 from meetscribe.merge import assign_speakers
+from meetscribe.net import display_url
 from meetscribe.registry import Registry, build_registry
 from meetscribe.render.markdown import render_markdown
 from meetscribe.types import (
@@ -76,7 +80,7 @@ class MeetingResult:
 
 def record_audio(
     config: AppConfig,
-    output_dir: Path,
+    output_dir: Path | None = None,
     *,
     duration_s: float | None = None,
     live: bool = False,
@@ -84,7 +88,11 @@ def record_audio(
     registry: Registry | None = None,
     hardware: HardwareInfo | None = None,
 ) -> Path:
-    """Record mic and system audio onto one host-clock timeline."""
+    """Record mic and system audio onto one host-clock timeline.
+
+    Returns the directory of the take: ``output_dir``, which must not hold an
+    earlier one, or a new timestamped directory under ``recording/``.
+    """
 
     events = sink or _Null()
     reg = registry or build_registry()
@@ -96,36 +104,54 @@ def record_audio(
             "Use `meetscribe transcribe <file>` or select macos, windows, or linux."
         )
     capture = reg.create("capture", name, config)
+    created = output_dir is None
+    if output_dir is None:
+        output_dir = new_recording_dir(Path("recording"))
+    ensure_unused(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    events.emit(
-        stage_event(
-            "capture",
-            "start",
-            message=f"Recording with {name}. Ctrl+C stops.",
-            backend=name,
-            duration_s=duration_s,
-        )
-    )
-    on_chunk = None
-    if live:
-        from meetscribe.audio.live import make_live_callback
-
-        asr_name = reg.resolve_asr(config.asr.backend, hw)
-        asr = reg.create("asr", asr_name, config)
-        sample_rate = int(getattr(capture, "sample_rate", config.capture.sample_rate))
-        on_chunk = make_live_callback(asr, language_hint(config.asr.language), events, sample_rate)
+    try:
         events.emit(
-            log_event(
-                "live",
-                f"Live transcription with {asr_name} every {config.capture.chunk_seconds:g}s",
+            stage_event(
+                "capture",
+                "start",
+                message=f"Recording with {name} to {output_dir}. Ctrl+C stops.",
+                backend=name,
+                output_dir=str(output_dir),
+                duration_s=duration_s,
             )
         )
-    capture.record(  # type: ignore[attr-defined]
-        output_dir,
-        duration_s=duration_s,
-        on_event=events.emit,
-        on_chunk=on_chunk,
-    )
+        on_chunk = None
+        if live:
+            from meetscribe.audio.live import make_live_callback
+
+            asr_name = reg.resolve_asr(config.asr.backend, hw)
+            asr = reg.create("asr", asr_name, config)
+            sample_rate = int(getattr(capture, "sample_rate", config.capture.sample_rate))
+            on_chunk = make_live_callback(
+                asr, language_hint(config.asr.language), events, sample_rate
+            )
+            events.emit(
+                log_event(
+                    "live",
+                    f"Live transcription with {asr_name} every {config.capture.chunk_seconds:g}s",
+                )
+            )
+        result = capture.record(  # type: ignore[attr-defined]
+            output_dir,
+            duration_s=duration_s,
+            on_event=events.emit,
+            on_chunk=on_chunk,
+        )
+        if not result.tracks:
+            raise AudioError(
+                f"Nothing was recorded: no audio arrived for {output_dir}. "
+                "Check the devices with `meetscribe devices` and record again."
+            )
+    except BaseException:
+        if created:
+            with suppress(OSError):  # Only an empty directory can be removed this way.
+                output_dir.rmdir()
+        raise
     events.emit(stage_event("capture", "done", message=f"Saved audio to {output_dir}"))
     return output_dir
 
@@ -160,6 +186,7 @@ def run_meeting(
     hw = hardware or detect_hardware()
     scratch = (work_dir or default_work_dir(config, mic, output)).expanduser()
     checkpoint = Checkpoint(scratch, resume=resume)
+    normalized_files: list[Path] = []
     try:
         events.emit(log_event("checkpoint", f"Checkpoints: {scratch}", work_dir=str(scratch)))
         captured = FileInput(mic=mic, system=system).record(scratch / "raw")
@@ -172,19 +199,10 @@ def run_meeting(
             )
         )
         source_paths = {track.path.resolve() for track in captured.tracks}
-        destinations = {
-            (scratch / "audio" / f"{track.track_id}.wav").resolve() for track in captured.tracks
-        }
-        aliases_source = any(
-            dest.exists() and source.samefile(dest)
-            for source in source_paths
-            for dest in destinations
-        )
-        if source_paths & destinations or aliases_source:
-            raise AudioError(
-                "Work directory would overwrite source audio. Choose another --work-dir."
-            )
-        normalized = normalize_tracks(captured, scratch / "audio", on_event=events.emit)
+        # A new directory each time: anything already in the work directory may be the user's.
+        audio_dir = Path(tempfile.mkdtemp(prefix=".normalized-", dir=scratch))
+        normalized_files = [audio_dir / f"{track.track_id}.wav" for track in captured.tracks]
+        normalized = normalize_tracks(captured, audio_dir, on_event=events.emit)
         inputs = [(track.track_id, file_fingerprint(track.path)) for track in captured.tracks]
         asr_config = asdict(config.asr)
         asr_config["resolved_backend"] = getattr(asr, "name", None) or reg.resolve_asr(
@@ -232,6 +250,7 @@ def run_meeting(
             for target in output_paths
         ):
             raise AudioError("Output would overwrite source audio. Choose another --output.")
+        _protect_manifest(destination, mic)
         _write(document, destination, events)
         llm_config = asdict(config.llm)
         llm_config.pop("api_key_env", None)
@@ -273,19 +292,21 @@ def run_meeting(
         )
         result = _write(document, destination, events)
         if keep_audio:
-            _keep_audio(scratch / "audio", result.markdown_path)
+            _keep_audio(normalized.tracks, scratch, result.markdown_path)
         return result
     except BaseException:
         events.emit(
             log_event(
                 "checkpoint",
-                f'Processing interrupted. Resume with --resume --work-dir "{scratch}" '
-                "using the same source and options.",
+                f'Processing interrupted. Resume with source "{mic}" and '
+                f'--resume --work-dir "{scratch}", using the same options.',
+                source=str(mic),
                 work_dir=str(scratch),
             )
         )
         raise
     finally:
+        _remove_normalized(normalized_files)
         checkpoint.close()
 
 
@@ -312,6 +333,8 @@ def summarize_file(
     """Fill in the summary for a transcript JSON sidecar and rewrite Markdown."""
 
     events = sink or _Null()
+    destination = output or json_path.with_suffix(".md")
+    _protect_manifest(destination)
     document = load_document(json_path)
     speaker_map = dict(document.speaker_map)
     speaker_map.update(config.speaker_map)
@@ -323,7 +346,7 @@ def summarize_file(
             log_event(
                 "summarize",
                 "Writing an extractive summary without calling the LLM endpoint "
-                f"at {config.llm.base_url}.",
+                f"at {display_url(config.llm.base_url)}.",
             )
         )
     document.summary = chosen.summarize(  # type: ignore[attr-defined]
@@ -333,7 +356,6 @@ def summarize_file(
         on_event=events.emit,
     )
     events.emit(stage_event("summarize", "done", message="Summary ready"))
-    destination = output or json_path.with_suffix(".md")
     return _write(document, destination, events)
 
 
@@ -428,7 +450,10 @@ def _polish(
             stage_event(
                 "polish",
                 "start",
-                message=f"Polishing with {_active_model(chosen, config)} at {config.llm.base_url}",
+                message=(
+                    f"Polishing with {_active_model(chosen, config)} "
+                    f"at {display_url(config.llm.base_url)}"
+                ),
             )
         )
     polished = chosen.polish(utterances, on_event=events.emit)
@@ -463,7 +488,8 @@ def _summarize(
                 "summarize",
                 "start",
                 message=(
-                    f"Summarizing with {_active_model(chosen, config)} at {config.llm.base_url}"
+                    f"Summarizing with {_active_model(chosen, config)} "
+                    f"at {display_url(config.llm.base_url)}"
                 ),
             )
         )
@@ -510,16 +536,47 @@ def _write(document: MeetingDocument, markdown_path: Path, events: EventSink) ->
     return MeetingResult(document=document, markdown_path=markdown_path, json_path=json_path)
 
 
-def _keep_audio(audio_dir: Path, markdown_path: Path) -> None:
-    if not audio_dir.is_dir():
+def _protect_manifest(markdown_path: Path, source: Path | None = None) -> None:
+    """Refuse a note that would replace the ``session.json`` of a take.
+
+    A source directory is protected even without one: a note's sidecar under
+    that name would make the directory impossible to load.
+    """
+    outputs = (markdown_path, markdown_path.with_suffix(".json"))
+    if not any(path.name.lower() == MANIFEST for path in outputs):
         return
+    directory = markdown_path.parent
+    is_take = source is not None and source.is_dir() and directory.resolve() == source.resolve()
+    if not is_take:
+        with suppress(AudioError):  # Any other session.json, such as an earlier note's sidecar.
+            is_take = listed_tracks(directory) is not None
+    if is_take:
+        raise AudioError(
+            f"Output would overwrite {directory / MANIFEST} of a recording. "
+            "Choose another --output."
+        )
+
+
+def _remove_normalized(files: Sequence[Path]) -> None:
+    """Remove the copies this run wrote, and their directory unless it holds anything else."""
+    for path in files:
+        with suppress(OSError):
+            path.unlink()
+    if files:
+        with suppress(OSError):
+            files[0].parent.rmdir()
+
+
+def _keep_audio(tracks: Sequence[AudioTrack], work_dir: Path, markdown_path: Path) -> None:
     dest = markdown_path.with_name(markdown_path.stem + ".audio")
-    resolved_dest, scratch = dest.resolve(), audio_dir.parent.resolve()
+    resolved_dest, scratch = dest.resolve(), work_dir.resolve()
     if dest.exists():
         raise AudioError(f"Audio output already exists: {dest}. Choose another --output.")
     if resolved_dest.is_relative_to(scratch) or scratch.is_relative_to(resolved_dest):
         raise AudioError("Audio output overlaps the work directory. Choose another --output.")
-    shutil.copytree(audio_dir, dest)
+    dest.mkdir()
+    for track in tracks:
+        shutil.copy2(track.path, dest)
 
 
 def _resolve_output(config: AppConfig, output: Path | None, document: MeetingDocument) -> Path:

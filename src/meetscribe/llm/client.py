@@ -7,6 +7,14 @@ import re
 from typing import Protocol
 
 from meetscribe.errors import LlmError
+from meetscribe.net import (
+    display_url,
+    failure_reason,
+    is_redirect,
+    mask_url,
+    openai_http_options,
+    redirect_message,
+)
 
 
 class ChatClient(Protocol):
@@ -59,15 +67,9 @@ class OpenAIChatClient:
 
     def complete(self, *, system: str, user: str) -> str:
         try:
-            from openai import OpenAI
+            from openai import DefaultHttpxClient, OpenAI, OpenAIError
         except ImportError as exc:
             raise LlmError("The openai package is not installed. Reinstall meetscribe.") from exc
-        client = OpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-        )
         request: dict[str, object] = {
             "model": self.model,
             "messages": [
@@ -92,9 +94,23 @@ class OpenAIChatClient:
                 extra["min_p"] = self.min_p
             request["extra_body"] = extra
         try:
-            response = client.chat.completions.create(**request)  # type: ignore[call-overload]
+            # DefaultHttpxClient keeps the SDK's own timeouts and connection limits.
+            with DefaultHttpxClient(**openai_http_options(self.base_url)) as http_client:
+                client = OpenAI(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    timeout=self.timeout,
+                    max_retries=self.max_retries,
+                    http_client=http_client,
+                )
+                response = client.chat.completions.create(**request)  # type: ignore[call-overload]
         except Exception as exc:
-            raise LlmError(f"LLM request to {self.base_url} failed: {exc}") from exc
+            status = getattr(exc, "status_code", None)
+            if isinstance(status, int) and is_redirect(status):
+                raise LlmError(f"LLM server {redirect_message(status, '[llm].base_url')}.") from exc
+            reason = str(exc) if isinstance(exc, OpenAIError) else failure_reason(exc)
+            reason = mask_url(reason, self.base_url)
+            raise LlmError(f"LLM request to {display_url(self.base_url)} failed: {reason}") from exc
         if not response.choices:
             raise LlmError("LLM returned no choices")
         return visible_completion(response.choices[0].message)

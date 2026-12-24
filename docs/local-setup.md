@@ -106,6 +106,7 @@ LLM 階段失敗時，修正後用原命令加 `--resume`，不用重做 ASR。
 `meetscribe run` 跑完會依 `[publish]` 設定推送：摘要、重點、決議、待辦當作訊息，
 完整的 `.md` 當作附件。送不出去時存到 `~/.local/state/meetscribe/outbox/`（0600），
 之後用 `meetscribe publish --flush` 補送；部分對象失敗時只補送沒送成功的對象。
+詳見下方「補送未送出的筆記」。
 
 ### 直接用 Slack API（`kind = "slack"`）
 
@@ -140,12 +141,59 @@ LLM 階段失敗時，修正後用原命令加 `--resume`，不用重做 ASR。
 
 拿不到 bot token 時，改用團隊的 n8n.cloud 或自架的 n8n，設定見 `deploy/n8n/README.md`。
 
+### 補送未送出的筆記
+
+```bash
+uv run --no-sync meetscribe publish --flush                  # 預設設定檔
+uv run --no-sync meetscribe -c work.toml publish --flush     # 另一份設定檔
+```
+
+所有設定檔共用同一個 outbox。每筆會記錄發送方式和目的地的雜湊值（不含 URL 或 token），
+`--flush` 只送出符合目前設定的筆記，其他的會跳過、留在 outbox 並列出原因：
+
+- webhook：`[publish].url` 必須和當初完全相同。
+- Slack：必須是同一個 workspace 和 bot，而且未送達的對象都還在 `slack_targets` 裡。
+  token 開頭是 `xoxb-數字-數字-` 時，用這兩段數字辨識；換新 token 後數字通常不變，但 Slack
+  沒有公開保證這個格式，數字變了就會跳過。其他格式以整個 token 辨識，換新後就是不同目的地，
+  例如開啟 token rotation 的 `xoxe.xoxb-…` 每 12 小時就會換。
+- 舊版留下的筆記沒有記錄目的地，一律跳過。
+
+確認內容可以送到目前設定的目的地後，用 `--send-here` 指定送出（可重複指定），
+可以寫檔名，或 outbox 內檔案的完整路徑；其他位置的檔案會被拒絕。
+舊版的筆記，或是更改 webhook URL 之後，都用這個方式：
+
+```bash
+uv run --no-sync meetscribe publish --flush --send-here 2026-01-02T100000-0123456789abcdef.json
+```
+
+符合目前設定的其他筆記也會一併送出。Slack 筆記若已記錄未送達的對象，仍只送給那些對象，
+不會改送目前的 `slack_targets`；要送到別的頻道，請改用 `meetscribe publish NOTE.md` 重新發送。
+
+格式損壞的檔案和 symbolic link 一律不送，會列出原因並留在 outbox，其他筆記照常送出。
+同時間只能有一個 `--flush`，第二個會直接報錯（結束代碼 `1`）；這時 `run` 和 `publish` 仍可存入新筆記。
+
+結束代碼：`0` 表示指定的筆記已送出，且 `--flush` 後 outbox 是空的；`1` 表示發送失敗、設定錯誤，
+或 `--flush` 後仍有筆記留在 outbox（包含跳過的）。
+
+### 轉址和 proxy
+
+webhook、Slack、ASR 和 LLM 的請求都不會跟隨轉址（3xx），以免內容或金鑰送到別的主機。
+看到轉址錯誤時，請把設定改成最終的 URL。本機位址（`localhost`、`127.0.0.0/8`、`::1`、`0.0.0.0`、`::`，
+包含 `127.1` 這類簡寫）一律直接連線，不經過 `HTTP_PROXY` 等環境變數指定的 proxy；
+其他主機仍照這些變數處理。
+
+這些請求的錯誤和進度訊息只顯示 URL 的協定、主機和 port。webhook 失敗時只顯示狀態碼，不顯示回應內容；
+ASR 和 LLM 伺服器的錯誤內容會保留，但其中若出現設定的 URL 路徑、查詢字串或帳密，會以 `…` 取代。
+第三方套件下載模型不經過這些規則。`[publish].url` 和 `[asr].server_url` 不能包含
+`使用者:密碼@`；webhook 的密鑰請放在 `token_env` 指定的環境變數。
+
 ## 錄音（需手動開始）
 
 ```bash
 uv run --no-sync meetscribe devices
-uv run --no-sync meetscribe record --duration 60 -o ~/Meetings/take
-uv run --no-sync meetscribe run ~/Meetings/take -o ~/Meetings/take.md
+take=~/Meetings/take-$(date +%Y%m%d-%H%M%S)
+uv run --no-sync meetscribe record --duration 60 -o "$take"
+uv run --no-sync meetscribe run "$take" -o "$take.md"
 ```
 
 可用 `--mic-device` / `--system-device` 指定裝置。請先確認參與者同意錄音。

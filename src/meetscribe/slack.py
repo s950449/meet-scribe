@@ -17,9 +17,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
+from http.client import HTTPException
 from typing import Any
 
 from meetscribe.errors import MeetscribeError
+from meetscribe.net import failure_reason, is_redirect, open_url
 
 SLACK_API = "https://slack.com/api"
 TARGET_PATTERN = re.compile(r"^[CGDUW][A-Z0-9]{6,}$")
@@ -101,6 +103,8 @@ def post_note(
                 client.upload(channel, filename, title, content, thread_ts=str(ts))
         except SlackError as exc:
             raise SlackError(f"Slack {target}: {exc}", remaining=pending) from exc
+        except (KeyError, TypeError) as exc:
+            raise SlackError(f"Slack {target}: unexpected reply", remaining=pending) from exc
         pending.pop(0)
 
 
@@ -163,24 +167,32 @@ class _Client:
     def _raw_post(self, url: str, content: bytes) -> None:
         if not url.startswith("https://") and not url.startswith(SLACK_API.split("/api")[0]):
             raise SlackError("upload URL is not HTTPS")
-        request = urllib.request.Request(
-            url,
-            data=content,
-            method="POST",
-            headers={"Content-Type": "application/octet-stream"},
-        )
+        try:
+            request = urllib.request.Request(
+                url,
+                data=content,
+                method="POST",
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        except ValueError as exc:
+            raise SlackError("upload URL is invalid") from exc
         self._open(request, "file upload")
 
     def _open(self, request: urllib.request.Request, what: str) -> bytes:
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with open_url(request, timeout=self.timeout) as response:
                 return bytes(response.read())
         except urllib.error.HTTPError as exc:
+            if is_redirect(exc.code):
+                raise SlackError(
+                    f"{what} answered with a redirect (HTTP {exc.code}), which meetscribe "
+                    "does not follow. Check for a proxy or captive portal in front of Slack"
+                ) from exc
             retry = exc.headers.get("Retry-After") if exc.headers else None
             hint = f" (retry after {retry}s)" if retry else ""
             raise SlackError(f"{what} returned HTTP {exc.code}{hint}") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise SlackError(f"{what} unreachable: {getattr(exc, 'reason', exc)}") from exc
+        except (OSError, HTTPException, ValueError) as exc:
+            raise SlackError(f"{what} unreachable: {failure_reason(exc)}") from exc
 
 
 def _esc(value: object) -> str:

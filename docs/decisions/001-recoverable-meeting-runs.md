@@ -27,6 +27,10 @@ and its JSON sidecar are separate files, not a transactional pair.
 ## Consequences
 
 Work directories survive success and failure, allowing retry without repeating
-completed inference. They contain meeting audio and text and consume disk until
-removed by the user. Existing meeting JSON remains a document interchange
-format; checkpoint metadata is kept separately so `summarize` remains compatible.
+completed inference. They contain meeting text and consume disk until removed by
+the user. Normalized audio lives in a new directory per run and is removed when
+that run ends, so no run deletes or overwrites a recording it did not write. A
+killed run can leave its directory behind; later runs do not remove it, because
+they cannot tell its files from ones the user put there. Existing meeting JSON
+remains a document interchange format; checkpoint metadata is kept separately so
+`summarize` remains compatible.

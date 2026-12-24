@@ -150,16 +150,22 @@ def test_changed_input_only_retranscribes_changed_track(tmp_path):
     assert asr.calls == ["system"]
 
 
-def test_work_directory_cannot_overwrite_source(tmp_path):
+@pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+def test_work_directory_cannot_overwrite_source(tmp_path, alias):
     args = setup(tmp_path)
     audio_dir = args["work_dir"] / "audio"
     audio_dir.mkdir(parents=True)
-    args["mic"] = audio_dir / "mic.wav"
-    _write_silence(args["mic"])
+    inside = audio_dir / "mic.wav"
+    if alias == "same":
+        args["mic"] = args["mic"].rename(inside)
+    elif alias == "hardlink":
+        inside.hardlink_to(args["mic"])
+    else:
+        inside.symlink_to(args["mic"])
     before = args["mic"].read_bytes()
-    with pytest.raises(MeetscribeError, match="overwrite source"):
-        run_meeting(**args, asr=CountingAsr(), do_summary=False)
-    assert args["mic"].read_bytes() == before
+    run_meeting(**args, asr=CountingAsr(), do_summary=False)
+    assert args["mic"].read_bytes() == inside.read_bytes() == before
+    assert inside.is_symlink() == (alias == "symlink")
 
 
 def test_checkpoint_rejects_concurrent_use_and_invalid_stage(tmp_path):
@@ -235,11 +241,12 @@ def test_keep_audio_preserves_existing_source_session(tmp_path):
     args["mic"] = source
     args["system"] = None
     marker = source / "session.json"
-    marker.write_text("original recording")
+    manifest = json.dumps({"sample_rate": 16000, "tracks": {"mic": {}, "system": {}}})
+    marker.write_text(manifest)
     before = (source / "mic.wav").read_bytes()
     with pytest.raises(MeetscribeError, match="Audio output already exists"):
         run_meeting(**args, asr=CountingAsr(), do_summary=False, keep_audio=True)
-    assert marker.read_text() == "original recording"
+    assert marker.read_text() == manifest
     assert (source / "mic.wav").read_bytes() == before
 
 

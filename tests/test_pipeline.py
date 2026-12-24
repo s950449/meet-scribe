@@ -1,10 +1,16 @@
+import io
+import json
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-from meetscribe.config import AppConfig
+from meetscribe.asr.openai_api import OpenAIApiWhisperAsr
+from meetscribe.config import AppConfig, AsrSettings, LlmSettings
 from meetscribe.document import load_document
+from meetscribe.events import StdioSink
+from meetscribe.llm.polisher import OpenAIPolisher
+from meetscribe.llm.summarizer import ExtractiveSummarizer, OpenAISummarizer
 from meetscribe.pipeline import run_meeting, summarize_file
 from meetscribe.types import AsrCapabilities, MeetingSummary, ProgressEvent, TranscriptSegment
 
@@ -139,3 +145,45 @@ def test_summarize_file_rewrites_markdown(tmp_path: Path) -> None:
     assert "週會 由 Me 主持。" in second.markdown_path.read_text(encoding="utf-8")
     assert load_document(second.json_path).summary.decisions == ("改用 gRPC。",)
     assert isinstance(second.document.started_at, datetime)
+
+
+def test_url_credentials_never_reach_events_or_files(tmp_path: Path) -> None:
+    url = "http://user:FAKEPASS@127.0.0.1:9/v1"
+    mic = tmp_path / "only.wav"
+    _write_silence(mic)
+    config = AppConfig(asr=AsrSettings(server_url=url), llm=LlmSettings(base_url=url))
+    posted = []
+
+    def poster(target, fields, audio, timeout):
+        posted.append(target)
+        return {"segments": [{"text": "我們改 API", "start": 0.0, "end": 0.2}]}
+
+    class Chat:
+        model = "fake-model"
+
+        def complete(self, *, system: str, user: str) -> str:
+            assert "FAKEPASS" not in system + user
+            return '{"utterances": [{"index": 0, "text": "改 API"}], "overview": "完成"}'
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    sink = StdioSink(json_events=True, json_stream=stdout, human_stream=stderr)
+    result = run_meeting(
+        config,
+        mic=mic,
+        output=tmp_path / "one.md",
+        sink=sink,
+        asr=OpenAIApiWhisperAsr(model="fake", server_url=url, poster=poster),
+        polisher=OpenAIPolisher(Chat()),
+        summarizer=OpenAISummarizer(Chat()),
+        environ={},
+    )
+    summarize_file(config, result.json_path, sink=sink, summarizer=ExtractiveSummarizer())
+
+    messages = [json.loads(line).get("message") or "" for line in stdout.getvalue().splitlines()]
+    for start in ("POST", "Polishing with", "Summarizing with", "Writing an extractive"):
+        (message,) = [text for text in messages if text.startswith(start)]
+        assert "http://127.0.0.1:9" in message
+    assert "FAKEPASS" not in stdout.getvalue() + stderr.getvalue()
+    for path in tmp_path.rglob("*"):
+        assert not path.is_file() or b"FAKEPASS" not in path.read_bytes()
+    assert posted == [f"{url}/audio/transcriptions"]

@@ -164,12 +164,11 @@ def test_posix_keyboard_reads_burst_and_restores_terminal(monkeypatch) -> None:
             os.close(master)
 
 
-def test_empty_recording_still_writes_session_manifest(tmp_path: Path) -> None:
-    directory = tmp_path / "empty"
-    session = SyncedWavSession(directory)
+def test_empty_recording_writes_no_session_manifest(tmp_path: Path) -> None:
+    session = SyncedWavSession(tmp_path)
     result = session.finish(datetime.now().astimezone())
     assert result.tracks == ()
-    assert (directory / "session.json").is_file()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_duration_starts_after_device_initialization(tmp_path: Path, monkeypatch) -> None:

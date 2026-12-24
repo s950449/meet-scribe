@@ -84,5 +84,23 @@ fail. To resend:
 uv run --no-sync meetscribe publish --flush
 ```
 
+Add `-c PATH` before `publish` if the note was sent with another config file.
+A flush sends only the notes queued for the current `url`. Notes for another
+URL or for Slack, and notes queued by versions that did not record a
+destination, are skipped and listed. After checking that a listed note may go to
+the current webhook, send it with:
+
+```bash
+uv run --no-sync meetscribe publish --flush --send-here FILE.json
+```
+
+You need this after changing `url`, for example from a test URL to the production
+URL. `FILE.json` is a name in the outbox or a path to a file there.
+`publish --flush` exits with 1 while any note is still queued, including skipped
+ones, or if another flush is running.
+
+A redirect (3xx) from the webhook counts as a failed delivery, and the note is
+queued. Set `url` to the final address, such as the `https://` one.
+
 The webhook answers only after Slack accepts the upload. A Slack error therefore
 also leaves the note queued instead of losing it.

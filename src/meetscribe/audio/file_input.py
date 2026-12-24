@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from meetscribe.audio.io import probe_wav
+from meetscribe.audio.take import listed_tracks
 from meetscribe.errors import AudioError
 from meetscribe.types import AudioTrack, CaptureCapabilities, CaptureResult, ProgressEvent
 
@@ -16,7 +17,8 @@ class FileInput:
 
     Pass one file as the microphone track, and an optional second file as system
     audio. Both files are assumed to start together. A directory that already
-    contains ``mic.wav`` and optional ``system.wav`` is accepted too.
+    contains ``mic.wav`` and optional ``system.wav`` is accepted too. When it has
+    a ``session.json``, only the tracks listed there are used.
     """
 
     name = "file"
@@ -82,12 +84,18 @@ class FileInput:
 
 def _resolve_session(source: Path, system: Path | None) -> tuple[Path, Path | None]:
     if source.is_dir():
+        listed = listed_tracks(source)
+        if listed is not None and "mic" not in listed:
+            raise AudioError(f"session.json in {source} lists no mic track")
         mic = source / "mic.wav"
         if not mic.is_file():
             raise AudioError(f"No mic.wav in session directory {source}")
         session_system = source / "system.wav"
         if system is not None:
             return mic, system
+        if listed is not None:
+            # A listed track that is missing is reported by the caller.
+            return mic, session_system if "system" in listed else None
         if session_system.is_file():
             return mic, session_system
         return mic, None
