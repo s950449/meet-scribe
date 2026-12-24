@@ -374,6 +374,8 @@ def summarize_file(
 ) -> MeetingResult:
     """Fill in the summary for a transcript JSON sidecar and rewrite Markdown."""
 
+    from meetscribe.agent import REVISION_NOTICE, with_notice
+
     events = sink or _Null()
     destination = output or json_path.with_suffix(".md")
     _protect_manifest(destination)
@@ -391,12 +393,15 @@ def summarize_file(
                 f"at {display_url(config.llm.base_url)}.",
             )
         )
+    agent_revision = document.summary.overview.startswith(REVISION_NOTICE)
     document.summary = chosen.summarize(  # type: ignore[attr-defined]
         document.utterances,
         title=document.title,
         speaker_map=document.speaker_map,
         on_event=events.emit,
     )
+    if agent_revision:
+        document.summary = with_notice(document.summary)
     events.emit(stage_event("summarize", "done", message="Summary ready"))
     return _write(document, destination, events)
 

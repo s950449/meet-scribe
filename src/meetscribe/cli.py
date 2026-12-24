@@ -220,6 +220,7 @@ def transcribe(
             polish_mode=polish_mode,
             speaker_map=parse_speaker_map(speaker) if speaker else None,
         )
+        _apply_no_polish(config, no_polish)
         result = run_meeting(
             config,
             mic=source,
@@ -389,6 +390,7 @@ def run(
             system_device=system_device,
             chunk_seconds=chunk_seconds,
         )
+        _apply_no_polish(config, no_polish)
         mic = source
         if mic is None:
             mic = record_audio(config, output_dir, duration_s=duration, live=live, sink=sink)
@@ -405,7 +407,19 @@ def run(
             work_dir=work_dir,
             resume=resume,
         )
-        if config.publish.auto if publish is None else publish:
+        unfinished = config.llm.polish_mode in {"agent", "none"}
+        if publish is None and config.publish.auto and unfinished:
+            sink.emit(
+                ProgressEvent(
+                    stage="publish",
+                    event="log",
+                    status="warning",
+                    message=f"Not published: polish_mode {config.llm.polish_mode} leaves the note "
+                    "without a finished summary. Publish it yourself with --publish or "
+                    "`meetscribe publish`.",
+                )
+            )
+        elif config.publish.auto if publish is None else publish:
             _publish(config, result.markdown_path, result.json_path, sink, strict=False)
 
     _guard(ctx, action)
@@ -599,6 +613,12 @@ def _config(ctx: typer.Context, **overrides: object) -> AppConfig:
     return load_config(ctx.obj.get("config_path"), overrides=cleaned)
 
 
+def _apply_no_polish(config: AppConfig, no_polish: bool) -> None:
+    """--no-polish skips only polishing, so it overrides an agent mode set in the config."""
+    if no_polish and config.llm.polish_mode == "agent":
+        config.llm.polish_mode = "llm"
+
+
 def _guard(ctx: typer.Context, action: Callable[[StdioSink], None]) -> None:
     sink = StdioSink(json_events=bool(ctx.obj.get("json_events")))
     try:
@@ -773,10 +793,11 @@ def apply_agent(
 ) -> None:
     """Validate and save an agent's edits separately from the original transcript."""
     from meetscribe.agent import save_revision
+    from meetscribe.text import load_json
 
     def action(sink: StdioSink) -> None:
         try:
-            body = json.loads(revision.read_text(encoding="utf-8"))
+            body = load_json(revision.read_text(encoding="utf-8"))
             if not isinstance(body, dict) or not isinstance(body.get("edits"), dict):
                 raise ValueError("Expected an object with an edits mapping")
             result = save_revision(

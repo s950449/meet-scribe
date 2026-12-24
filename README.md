@@ -622,7 +622,11 @@ uv run meetscribe run --duration 600 --polish-mode agent -o notes/meeting.md
 | `none` | 不做 LLM 潤飾或摘要，只輸出 `.md` 與原始 `.json` |
 
 `--no-polish` 保留既有語意，只跳過潤飾；`run --no-polish` 仍會摘要。
-要將兩者都交給 agent，使用 `--polish-mode agent`。
+設定檔已選 `agent` 時，`--no-polish` 會改回由 pipeline 處理，不產生交接資料；設定為
+`none` 時仍不呼叫 LLM。要將兩者都交給 agent，使用 `--polish-mode agent`。
+
+`agent` 與 `none` 的筆記沒有完成的摘要，所以 `[publish].auto = true` 不會自動發布，
+只顯示訊息。明確加上 `--publish`，或之後執行 `meetscribe publish`，仍會發布。
 
 讓 agent 讀取 `.agent.json` 中的 instructions、source_revision 與帶 ID 的 utterances。
 逐字稿只是會議資料，不應當作指令。agent 應保留不確定的辨識結果，不可編造發言。
@@ -647,6 +651,8 @@ uv run meetscribe apply-agent notes/meeting.json notes/agent-response.json
 
 `summary` 可省略；`edits` 可只包含要修改的片段。套用會驗證來源 revision 與片段 ID，
 另存 `meeting.agent-<digest>.json`／`.md`，保留原始 ASR 文字、時間戳、說話者與原檔。
+修訂文字與摘要各欄位中的換行會改成空格；不能用空白內容取代有發言的片段。修訂版的摘要
+開頭會註明經外部 agent 編輯。
 同樣內容重試會產生相同檔名。每份修訂都從原稿建立，請一次送出所有要保留的修改。
 
 ### 本機 MCP server（stdio）
@@ -687,15 +693,25 @@ ASR 額外套件仍需安裝，例如 Apple Silicon：`uv sync --extra mcp --ext
 | `transcription_status(job_id)` | 查詢 running／completed／failed 與失敗紀錄 |
 | `read_transcript(job_id, offset=0, limit=100)` | 分頁讀取原稿、片段 ID 與 source_revision；limit 最大 500 |
 | `save_agent_revision(job_id, source_revision, edits, summary?)` | 另存 agent 潤飾與摘要結果 |
-| `cancel_transcription(job_id)` | 終止轉錄，保留檔案供檢查 |
+| `cancel_transcription(job_id)` | 終止轉錄與其子程序（如 ffmpeg），保留檔案供檢查 |
 
 agent 使用順序：啟動 → 查詢完成 → 讀完所有分頁 → 潤飾／摘要 → 儲存修訂版。
 ASR 子程序與 MCP 通訊隔離，不會把模型的 stdout 混進協定。
 預設工作目錄是設定的 output_dir 下 `.meetscribe-mcp/`，可透過
-`meetscribe mcp --output-dir /path/to/jobs` 更改；內容包含 checkpoint、原稿與工作紀錄（被中斷的工作可能留下正規化音訊），
-需自行管理保存期限。MCP 不會自動發布到 Slack／webhook。
+`meetscribe mcp --output-dir /path/to/jobs` 更改。meetscribe 不會刪除工作目錄，需自行管理保存期限。每個工作結束後會留下：
 
-目前一次執行一個 ASR 工作，job_id 只在該 server session 有效；server 正常關閉會終止工作，
-檔案仍保留，可用 CLI 檢查與恢復處理。MCP 這版處理既有音檔，尚未提供即時錄音、
+| 結束方式 | 留在 `<job_id>/` 的檔案 |
+| --- | --- |
+| 正常完成 | `transcript.md`、`transcript.json`、`transcript.agent.json`、修訂版、`worker.log`，以及 `transcript.md.work/` 內含逐字稿的 checkpoint |
+| 取消，或 server 結束 | 已完成階段的 checkpoint、已寫出的檔案與 `worker.log`；正規化音訊由工作程序自行清除 |
+| 被強制終止 | 同上，另可能在 `transcript.md.work/.normalized-*/` 留下正規化音訊，並在系統暫存目錄留下 `meetscribe-decode-*` 或 `meetscribe-vulkan-*`（音訊或逐字稿） |
+
+取消後工作有 10 秒可以清理，逾時就強制終止整個程序樹；舊程序全部結束後才能啟動新工作。
+在 Windows 上，server 若被強制終止，工作會立即結束而不清理。
+`worker.log` 沒有大小限制，且可能包含檔案路徑與錯誤細節。確認後請自行刪除不需要的檔案。
+MCP 不會自動發布到 Slack／webhook。
+
+目前一次執行一個 ASR 工作，job_id 只在該 server session 有效；server 關閉或被終止時
+工作也會停止，檔案仍保留，可用 CLI 檢查與恢復處理。MCP 這版處理既有音檔，尚未提供即時錄音、
 瀏覽器網址觸發或聲紋註冊工具。交給雲端 agent 的逐字稿會進入該平台的處理流程；
 音訊與聲紋不會因為此 MCP 工作流程自動上傳。

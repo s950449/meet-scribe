@@ -2,23 +2,141 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
+import time
 import uuid
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
-from typing import Any
+from threading import Event, Lock, Thread
+from typing import IO, Any
 
 from meetscribe.agent import INSTRUCTIONS, agent_payload, save_revision
 from meetscribe.errors import MeetscribeError
 
+# Seconds a worker gets to clean up before its process tree is killed.
+STOP_TIMEOUT = 10.0
+KILL_TIMEOUT = 5.0
+# Reported as a failure: the system discarded the worker's real exit status.
+UNKNOWN_EXIT = 255
+CREATE_SUSPENDED = 0x00000004  # Windows process creation flag, not in subprocess.
+
 
 @dataclass
 class Job:
+    """A worker that leads its own process group (POSIX) or job object (Windows)."""
+
     process: subprocess.Popen
     directory: Path
+    windows_job: Any = None
+    # Held while signalling or reaping, so a signal cannot follow the reaping of the leader.
+    lock: Lock = field(default_factory=Lock)
+    gone: bool = False
+
+    def poll(self) -> int | None:
+        """The worker's exit code, or None while any process of its tree is left."""
+        with self.lock:
+            if self.process.returncode is None:
+                try:
+                    if not self._leader_exited():
+                        return None
+                except ChildProcessError:
+                    # Reaped by the system, so the group ID may belong to others: no signal.
+                    self.process.returncode = UNKNOWN_EXIT
+                else:
+                    # Children outlive only a crashed or killed worker.
+                    self._kill()
+                    self.process.wait()
+                self._close_stdin()
+            self.gone = self.gone or self._tree_gone()
+            return self.process.returncode if self.gone else None
+
+    def stop(self) -> None:
+        """Ask the worker to clean up and exit, then kill whatever is left."""
+        with self.lock:
+            if self.process.returncode is None:
+                if sys.platform == "win32":
+                    with suppress(OSError):  # No shared console: killed after the timeout.
+                        self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                self._close_stdin()  # See _watch_server.
+        if self._wait(STOP_TIMEOUT):
+            return
+        with self.lock:
+            if self.process.returncode is None:
+                self._kill()
+        self._wait(KILL_TIMEOUT)
+
+    def _wait(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def _close_stdin(self) -> None:
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
+
+    def _leader_exited(self) -> bool:
+        """Check without reaping: until then the group ID cannot be reused."""
+        if sys.platform == "win32":
+            return self.process.poll() is not None
+        pid = self.process.pid
+        if hasattr(os, "waitid"):
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        # macOS before Python 3.13. There, a group with only a zombie left refuses signals.
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        return False
+
+    def _kill(self) -> None:
+        """Kill the tree. On POSIX the leader must not have been reaped yet."""
+        if sys.platform == "win32":
+            import win32job
+
+            win32job.TerminateJobObject(self.windows_job, 1)
+        elif signal.getsignal(signal.SIGCHLD) is not signal.SIG_IGN:
+            # Ignoring SIGCHLD reaps the leader at any moment. The worker then has to kill its
+            # own group, see _watch_server.
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+
+    def _tree_gone(self) -> bool:
+        if sys.platform == "win32":
+            import win32job
+
+            info = win32job.QueryInformationJobObject(
+                self.windows_job, win32job.JobObjectBasicAccountingInformation
+            )
+            return info["ActiveProcesses"] == 0
+        try:
+            os.killpg(self.process.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        return _only_zombies(self.process.pid)
+
+
+def _only_zombies(group: int) -> bool:
+    """Whether /proc shows members of the group, all dead. Some containers never reap orphans."""
+    found = False
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            # After the name: state, parent, group, ..., and the thread count in field 20.
+            fields = stat.read_bytes().rpartition(b")")[2].split()
+        except OSError:  # Exited meanwhile.
+            continue
+        if int(fields[2]) == group:
+            if fields[0] not in (b"Z", b"X") or int(fields[17]) > 1:
+                return False
+            found = True
+    return found
 
 
 class TranscriptionJobs:
@@ -37,8 +155,10 @@ class TranscriptionJobs:
             return self._start(source, system, title)
 
     def _start(self, source: str, system: str | None, title: str | None) -> dict[str, str]:
-        if any(job.process.poll() is None for job in self.jobs.values()):
-            raise MeetscribeError("A transcription is already running; wait or cancel it")
+        if any(job.poll() is None for job in self.jobs.values()):
+            raise MeetscribeError(
+                "A transcription is already running or still stopping; wait or cancel it"
+            )
         audio = Path(source).expanduser().resolve()
         if not audio.exists():
             raise MeetscribeError(f"Audio source not found: {audio}")
@@ -48,7 +168,8 @@ class TranscriptionJobs:
         job_id = uuid.uuid4().hex
         directory = self.root / job_id
         directory.mkdir(parents=True, exist_ok=False, mode=0o700)
-        command = [sys.executable, "-m", "meetscribe", "--json-events"]
+        # -P and _worker_env keep the current directory off the module search path.
+        command = [sys.executable, "-P", "-m", "meetscribe.mcp_server", "--json-events"]
         if self.config_path is not None:
             command += ["--config", str(self.config_path.expanduser().resolve())]
         command += [
@@ -64,10 +185,7 @@ class TranscriptionJobs:
         if title is not None:
             command += ["--title", title]
         with (directory / "worker.log").open("wb") as log:
-            process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
-            )
-        self.jobs[job_id] = Job(process, directory)
+            self.jobs[job_id] = _spawn(command, log, directory)
         return {"job_id": job_id, "status": "running"}
 
     def _job(self, job_id: str) -> Job:
@@ -78,7 +196,7 @@ class TranscriptionJobs:
 
     def status(self, job_id: str) -> dict[str, Any]:
         job = self._job(job_id)
-        code = job.process.poll()
+        code = job.poll()
         state = "running" if code is None else "completed" if code == 0 else "failed"
         result: dict[str, Any] = {"job_id": job_id, "status": state, "exit_code": code}
         if code is not None:
@@ -97,13 +215,8 @@ class TranscriptionJobs:
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         job = self._job(job_id)
-        if job.process.poll() is None:
-            job.process.terminate()
-            try:
-                job.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                job.process.kill()
-                job.process.wait()
+        if job.poll() is None:
+            job.stop()
         return self.status(job_id)
 
     def close(self) -> None:
@@ -111,7 +224,66 @@ class TranscriptionJobs:
             self.cancel(job_id)
 
 
+def _spawn(command: list[str], log: IO[bytes], directory: Path) -> Job:
+    if sys.platform == "win32":
+        import ctypes
+
+        import win32job
+
+        windows_job = win32job.CreateJobObject(None, "")
+        limits = win32job.QueryInformationJobObject(
+            windows_job, win32job.JobObjectExtendedLimitInformation
+        )
+        # Windows closes the handle, and so kills the tree, however this server ends.
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(
+            windows_job, win32job.JobObjectExtendedLimitInformation, limits
+        )
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=_worker_env(),
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+        )
+        try:
+            # Suspended until it is in the job: in a virtual environment python.exe is a launcher,
+            # and an interpreter that it started earlier would stay outside.
+            handle = int(process._handle)
+            win32job.AssignProcessToJobObject(windows_job, handle)
+            if ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(handle)) != 0:
+                raise MeetscribeError("Could not start the transcription worker")
+        except BaseException:
+            process.kill()
+            raise
+        return Job(process, directory, windows_job)
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env=_worker_env(),
+        start_new_session=True,
+    )
+    return Job(process, directory)
+
+
+def _worker_env() -> dict[str, str]:
+    """Drop PYTHONPATH entries that are, or depend on, the current directory."""
+    env = dict(os.environ)
+    entries = [
+        entry
+        for entry in env.pop("PYTHONPATH", "").split(os.pathsep)
+        if os.path.isabs(entry) and os.path.realpath(entry) != os.path.realpath(os.curdir)
+    ]
+    if entries:
+        env["PYTHONPATH"] = os.pathsep.join(entries)
+    return env
+
+
 def create_server(root: Path, config_path: Path | None = None) -> Any:
+    import anyio.to_thread
     from mcp.server.fastmcp import FastMCP
 
     jobs = TranscriptionJobs(root, config_path)
@@ -146,9 +318,10 @@ def create_server(root: Path, config_path: Path | None = None) -> Any:
         return jobs.status(job_id)
 
     @server.tool()
-    def cancel_transcription(job_id: str) -> dict[str, Any]:
-        """Stop a transcription worker; retain its audio/checkpoints for inspection."""
-        return jobs.cancel(job_id)
+    async def cancel_transcription(job_id: str) -> dict[str, Any]:
+        """Stop a transcription and its child processes; keep checkpoints and worker.log."""
+        # Stopping can take seconds; the server keeps answering meanwhile.
+        return await anyio.to_thread.run_sync(jobs.cancel, job_id)
 
     @server.tool()
     def read_transcript(job_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
@@ -191,4 +364,49 @@ def serve(root: Path, config_path: Path | None = None) -> None:
         server = create_server(root, config_path)
     except ImportError as exc:
         raise MeetscribeError("Install MCP support with: uv sync --extra mcp") from exc
+    if sys.platform != "win32":
+        # A parent may have left it ignored, which would discard the workers' exit status.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     server.run(transport="stdio")
+
+
+def _worker(args: list[str]) -> None:
+    """Run the CLI as a worker that stops when its server cancels it or goes away."""
+    stopping = Event()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    if sys.platform == "win32":  # The server's job object covers the rest.
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    else:
+        server = os.dup(0)
+        null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null, 0)
+        os.close(null)
+        Thread(target=_watch_server, args=(server, stopping), daemon=True).start()
+    try:
+        from meetscribe.cli import app
+
+        app(args=args, prog_name="meetscribe")
+    finally:
+        if stopping.is_set():
+            # Nobody else can stop a leftover child once the server is dead.
+            sys.stdout.flush()
+            _signal_own_group(signal.SIGKILL)
+
+
+def _watch_server(server: int, stopping: Event) -> None:
+    """Interrupt the worker's group when the pipe from the server closes."""
+    while os.read(server, 1024):
+        pass
+    stopping.set()
+    _signal_own_group(signal.SIGINT)
+    time.sleep(STOP_TIMEOUT)
+    _signal_own_group(signal.SIGKILL)
+
+
+def _signal_own_group(signum: int) -> None:
+    # By our own PID: this fails, instead of reaching others, unless we lead the group.
+    os.killpg(os.getpid(), signum)
+
+
+if __name__ == "__main__":
+    _worker(sys.argv[1:])
