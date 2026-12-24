@@ -177,6 +177,13 @@ class Checkpoint:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise MeetscribeError(f"Invalid checkpoint {self.path}: {exc}") from exc
 
+    def model(self, name: str, key: str) -> str | None:
+        """The model of the saved result, or None if there is no result or it names none."""
+
+        entry = self.entries.get(name)
+        model = entry.get("model") if entry is not None and entry["key"] == key else None
+        return model if isinstance(model, str) else None
+
     def stage(
         self,
         name: str,

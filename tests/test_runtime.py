@@ -1,4 +1,6 @@
+import io
 import json
+import os
 import platform
 from datetime import datetime
 from pathlib import Path
@@ -24,20 +26,31 @@ from meetscribe.audio.devices import (
     choose_wasapi_devices,
     parse_pactl_short,
 )
+from meetscribe.audio.io import write_wav_mono
 from meetscribe.audio.linux import LinuxCapture
 from meetscribe.audio.live import make_live_callback
 from meetscribe.audio.macos import MacOSCapture
 from meetscribe.audio.sync import SyncedWavSession
 from meetscribe.cli import app
-from meetscribe.config import AppConfig, AsrSettings
+from meetscribe.config import AppConfig, AsrSettings, load_config
 from meetscribe.diarization.pyannote import PyannoteDiarizer
+from meetscribe.document import dump_document
 from meetscribe.errors import AudioError, BackendNotInstalled, MeetscribeError, ModelMissing
-from meetscribe.events import stage_event
+from meetscribe.events import OncePerRun, StdioSink, stage_event
 from meetscribe.hardware import HardwareInfo
+from meetscribe.mcp_server import TranscriptionJobs, _warnings
+from meetscribe.pipeline import _asr_model, summarize_file
 from meetscribe.probe import describe_backend
-from meetscribe.programs import find_whisper_cli
+from meetscribe.programs import find_program, find_system_audio, find_whisper_cli
+from meetscribe.publish import default_outbox
 from meetscribe.registry import build_registry
-from meetscribe.types import AudioTrack, ProgressEvent, TranscriptSegment
+from meetscribe.types import (
+    AudioTrack,
+    MeetingDocument,
+    MeetingSummary,
+    ProgressEvent,
+    TranscriptSegment,
+)
 
 
 class _Sink:
@@ -110,6 +123,114 @@ def test_ggml_and_openvino_resolution(tmp_path: Path) -> None:
     assert ov_warning is not None
     with pytest.raises(ModelMissing):
         resolve_openvino_dir("openai/whisper-tiny", TURBO, tmp_path / "missing")
+
+
+def _turbo_ir(folder: Path) -> Path:
+    turbo = folder / "whisper-large-v3-turbo-ov"
+    turbo.mkdir()
+    (turbo / "generation_config.json").write_text("{}", encoding="utf-8")
+    return turbo
+
+
+@pytest.mark.parametrize(
+    "model", ["openai/whisper-tiny", "acme/whisper-large-v3-turbo", f"{BREEZE}@v1", f"{TURBO}@v1"]
+)
+def test_openvino_names_the_model_that_it_substitutes(tmp_path: Path, model: str) -> None:
+    turbo = _turbo_ir(tmp_path)
+    resolved, warning = resolve_openvino_dir(model, TURBO, tmp_path)
+    assert resolved == turbo
+    assert warning is not None and model in warning and f"Using {turbo.name} instead" in warning
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["", TURBO, "turbo", "large-v3-turbo", "mobiuslabsgmbh/faster-whisper-large-v3-turbo"],
+)
+def test_openvino_has_no_warning_for_turbo_itself(tmp_path: Path, model: str) -> None:
+    turbo = _turbo_ir(tmp_path)
+    assert resolve_openvino_dir(model, TURBO, tmp_path) == (turbo, None)
+
+
+@pytest.mark.parametrize("backend", ["openvino", "vulkan", "mlx"])
+def test_substituted_model_reaches_text_events_and_mcp(tmp_path: Path, backend: str) -> None:
+    _turbo_ir(tmp_path)
+    (tmp_path / "ggml-large-v3-turbo.bin").write_bytes(b"ggml")
+
+    class Pipeline:
+        def __init__(self, *args: object, **kwargs: object) -> None: ...
+
+        def generate(self, *args: object, **kwargs: object) -> None: ...
+
+    def run_cli(command: list[str], output: Path) -> None:
+        output.write_text('{"transcription": []}', encoding="utf-8")
+
+    if backend == "openvino":
+        asr = OpenVINOWhisperAsr(
+            model="acme/other",
+            fallback_model=TURBO,
+            model_dir=tmp_path,
+            pipeline_factory=Pipeline,
+            device_lister=lambda: ["CPU"],
+            audio_loader=lambda path: np.zeros(16),
+        )
+    elif backend == "vulkan":
+        asr = VulkanWhisperAsr(
+            model=BREEZE, fallback_model=TURBO, model_dir=tmp_path, runner=run_cli
+        )
+    else:
+        asr = MlxWhisperAsr(
+            model="acme/other", fallback_model=TURBO, transcribe_fn=lambda *args, **kwargs: {}
+        )
+    log, text = io.StringIO(), io.StringIO()
+    sink = OncePerRun(StdioSink(json_events=True, json_stream=log, human_stream=text))
+    config = AppConfig(asr=AsrSettings(model=asr.requested_model, model_dir=str(tmp_path)))
+    note = _asr_model(config, asr.name)[1]
+    assert note is not None
+    sink.emit(note)  # For a track of which --resume keeps the transcript. The same event.
+    for track in ("mic", "system"):
+        asr.transcribe(tmp_path / "a.wav", track_id=track, on_event=sink.emit)
+    (tmp_path / "worker.log").write_text(log.getvalue(), encoding="utf-8")
+    (warning,) = _warnings(tmp_path / "worker.log")
+    assert asr.requested_model in warning and "large-v3-turbo" in warning
+    assert text.getvalue().count(warning) == 1
+
+
+def test_once_per_run_keeps_events_that_differ() -> None:
+    sink = _Sink()
+    once = OncePerRun(sink)
+    events = [
+        ProgressEvent(stage="asr", event="log"),
+        ProgressEvent(stage="asr", event="log", data=(("n", [1]),)),
+        ProgressEvent(stage="asr", event="log", message="x"),
+        ProgressEvent(stage="asr", event="log", message="x", status="warning"),
+        ProgressEvent(stage="asr", event="log", message="x", data=(("n", [1]),)),
+    ]
+    for event in (*events, *events):
+        once.emit(event)
+    assert sink.events == [*events, *events[:2]]
+
+
+@pytest.mark.parametrize(("device", "status"), [("GPU", "warning"), ("auto", None)])
+def test_unavailable_openvino_device_is_a_warning(tmp_path: Path, device: str, status) -> None:
+    class Pipeline:
+        def __init__(self, *args: object, **kwargs: object) -> None: ...
+
+        def generate(self, *args: object, **kwargs: object) -> None: ...
+
+    _turbo_ir(tmp_path)
+    asr = OpenVINOWhisperAsr(
+        model=TURBO,
+        fallback_model=TURBO,
+        device=device,
+        model_dir=tmp_path,
+        pipeline_factory=Pipeline,
+        device_lister=lambda: ["CPU"],
+        audio_loader=lambda path: np.zeros(16),
+    )
+    events = []
+    asr.transcribe(tmp_path / "a.wav", track_id="mic", on_event=events.append)
+    (event,) = [item for item in events if "Using CPU" in (item.message or "")]
+    assert event.status == status
 
 
 def test_openvino_device_selection_and_fake_pipeline(tmp_path: Path) -> None:
@@ -387,6 +508,73 @@ def test_unknown_home_in_a_path_setting_is_a_normal_error(tmp_path: Path, monkey
     if platform.system() != "Darwin":
         assert listed["vulkan"]["usable"] is False
         assert "Path not found: ~no-such-user-here/x" in listed["vulkan"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "setting"),
+    [
+        (["-c", "~no-such-user-here/x", "backends"], "--config"),
+        (["transcribe", "MIC", "-o", "~no-such-user-here/x"], "--output"),
+        (["transcribe", "MIC", "-o", "~no-such-user-here/x.txt", "--resume"], "--output"),
+        (["transcribe", "MIC", "--work-dir", "~no-such-user-here/x"], "--work-dir"),
+        (["transcribe", "~no-such-user-here/x"], "the source"),
+        (["mcp", "--output-dir", "~no-such-user-here/x"], "--output-dir or output_dir"),
+    ],
+)
+def test_unknown_home_in_an_option_is_a_normal_error(
+    tmp_path: Path, monkeypatch, arguments: list[str], setting: str
+) -> None:
+    if arguments[0] == "mcp":
+        pytest.importorskip("mcp")
+    monkeypatch.chdir(tmp_path)
+    mic = tmp_path / "mic.wav"
+    write_wav_mono(mic, np.zeros(1600), 16000)
+    arguments = [str(mic) if item == "MIC" else item for item in arguments]
+    if "-c" not in arguments:
+        arguments = ["-c", str(_empty(tmp_path)), *arguments]
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Path not found: ~no-such-user-here/x" in result.output
+    assert f"Correct {setting}." in result.output
+
+
+def test_unknown_home_in_other_settings_is_a_normal_error(tmp_path: Path) -> None:
+    value = "~no-such-user-here/x"
+    config = tmp_path / "config.toml"
+    config.write_text(f'output_dir = "{value}"')
+    note = tmp_path / "note.json"
+    document = MeetingDocument("t", datetime(2026, 1, 1), MeetingSummary(overview=""), ())
+    dump_document(document, note)
+    for name, load in {
+        "output_dir": lambda: load_config(config),
+        "MEETSCRIBE_CONFIG": lambda: load_config(environ={"MEETSCRIBE_CONFIG": value}),
+        "XDG_CONFIG_HOME": lambda: load_config(environ={"XDG_CONFIG_HOME": value}),
+        "MEETSCRIBE_OUTBOX": lambda: default_outbox({"MEETSCRIBE_OUTBOX": value}),
+        "XDG_STATE_HOME": lambda: default_outbox({"XDG_STATE_HOME": value}),
+        "--output": lambda: summarize_file(AppConfig(), note, output=Path(value)),
+        "source": lambda: TranscriptionJobs(tmp_path).start(value),
+        "system": lambda: TranscriptionJobs(tmp_path).start(str(config), value),
+        "--config": lambda: TranscriptionJobs(tmp_path, Path(value)).start(str(config)),
+    }.items():
+        with pytest.raises(MeetscribeError, match=f"Path not found: {value} .*Correct {name}"):
+            load()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ignores relative entries")
+def test_relative_path_entry_gives_an_absolute_program(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name in ("ffmpeg", "whisper-cli", "meetscribe-system-audio"):
+        (folder / name).write_text("")
+        (folder / name).chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MEETSCRIBE_WHISPER_CPP", raising=False)
+    monkeypatch.delenv("MEETSCRIBE_SYSTEM_AUDIO_BIN", raising=False)
+    monkeypatch.setenv("PATH", "bin")
+    assert find_program("ffmpeg") == str(folder / "ffmpeg")
+    assert find_whisper_cli() == str(folder / "whisper-cli")
+    assert find_system_audio() == str(folder / "meetscribe-system-audio")
+    assert find_program("missing") is None
 
 
 def _empty(directory: Path) -> Path:

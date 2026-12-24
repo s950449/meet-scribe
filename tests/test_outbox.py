@@ -669,3 +669,12 @@ def test_entry_name_cannot_leave_the_outbox() -> None:
             name = publish._entry_name({**usual, key: bad}, config)
             assert Path(name).name == name and "\\" not in name and "\0" not in name
             assert not name.startswith(".") and len(name.encode()) < 128
+
+
+def test_unknown_home_of_the_outbox_keeps_the_reason_of_the_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("MEETSCRIBE_OUTBOX", "~no-such-user-here/x")
+    error = "unreachable.*not queued .*Correct MEETSCRIBE_OUTBOX.*still on disk"
+    with pytest.raises(MeetscribeError, match=error):
+        publish_note(_webhook_config(DOWN), _note(tmp_path))

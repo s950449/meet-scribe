@@ -97,6 +97,65 @@ def test_asr_failure_is_reported_once(error: Exception) -> None:
     assert [str(error) in message for message in sink.messages] == [True]
 
 
+def test_model_warning_comes_once_with_live(tmp_path: Path) -> None:
+    from meetscribe.audio.devices import AudioDevice
+    from meetscribe.events import log_event
+
+    calls = []
+
+    class Substitute:
+        def transcribe(self, *args, on_event, track_id, **kwargs):
+            calls.append(track_id)
+            on_event(log_event("asr", "Using turbo instead", status="warning"))
+            return []
+
+    def opener(device, track, session, rate):
+        session.write(track, 0.0, np.full(rate, 0.3, dtype=np.float32), rate)
+
+    devices = [AudioDevice("1", "m", "mic"), AudioDevice("2", "s", "monitor")]
+    capture = LinuxCapture(source_lister=lambda: devices, stream_opener=opener, chunk_seconds=0.5)
+    registry = Registry()
+    for kind, backend in (("asr", Substitute()), ("capture", capture)):
+        registry.register(
+            BackendSpec(
+                kind=kind,
+                name="fake",
+                description="",
+                device="fake",
+                implemented=True,
+                factory=lambda config, backend=backend: backend,
+            )
+        )
+    config = AppConfig(capture=CaptureSettings(backend="fake"))
+    config.asr.backend = "fake"
+    sink = Sink()
+    record_audio(config, tmp_path / "take", registry=registry, duration_s=0, live=True, sink=sink)
+    assert len(calls) > 1
+    assert sink.messages.count("Using turbo instead") == 1
+
+
+def test_run_shows_a_warning_of_the_live_text_only_once(tmp_path: Path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from meetscribe import cli
+    from meetscribe.errors import MeetscribeError
+    from meetscribe.events import log_event
+
+    def warn(*args, sink, **kwargs):
+        sink.emit(log_event("asr", "Using turbo instead", status="warning"))
+        return tmp_path
+
+    def stop(*args, **kwargs):
+        warn(*args, **kwargs)
+        raise MeetscribeError("stopped here")
+
+    monkeypatch.setattr(cli, "record_audio", warn)
+    monkeypatch.setattr(cli, "run_meeting", stop)
+    result = CliRunner().invoke(cli.app, ["run", "--live", "-o", str(tmp_path / "note.md")])
+    assert "stopped here" in result.output
+    assert result.output.count("Using turbo instead") == 1
+
+
 def test_live_recording_survives_failing_asr_and_stops_its_worker(tmp_path: Path) -> None:
     from meetscribe.audio.devices import AudioDevice
 

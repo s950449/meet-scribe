@@ -287,15 +287,15 @@ def test_killed_take_is_used_without_a_warning(tmp_path: Path) -> None:
 
 def test_complete_and_streamed_wavs_have_no_warning(tmp_path: Path) -> None:
     source = write_wav(tmp_path / "a.wav")
-    assert cut_off_message(source) is None
+    assert cut_off_message(source, 0.0) is None
     for length in (0xFFFFFFFF, 0x7FFFFFFF, 0x7FFFF000):
         with source.open("r+b") as handle:
             handle.seek(40)
             handle.write(struct.pack("<I", length))
-        assert cut_off_message(source) is None
+        assert cut_off_message(source, 0.0) is None
         assert prepare_track(source, tmp_path / "out.wav", "mic").duration_s == 1
     (tmp_path / "a.mp3").write_bytes(b"ID3")
-    assert cut_off_message(tmp_path / "a.mp3") is None
+    assert cut_off_message(tmp_path / "a.mp3", 0.0) is None
 
 
 @pytest.mark.parametrize("size", [0, 3, 12, 30])
@@ -390,7 +390,7 @@ def test_wav_with_a_header_never_completed_is_used(tmp_path, width: int, riff: i
 def test_empty_wav_with_metadata_holds_no_audio(tmp_path: Path, tail: bytes) -> None:
     source = write_wav(tmp_path / "a.wav", frames=0)
     source.write_bytes(source.read_bytes() + tail)
-    assert cut_off_message(source) is None
+    assert cut_off_message(source, 0.0) is None
     with pytest.raises(AudioError, match=r"a\.wav holds no audio"):
         prepare_track(source, tmp_path / "out.wav", "mic")
 
@@ -422,7 +422,8 @@ def test_crafted_wav_is_not_read_into_memory(tmp_path: Path, case: str) -> None:
         path = Path(sys.argv[1])
         try:
             with io._read_wav(path) as (rate, blocks):
-                print(rate, sum(block.size for block in blocks), bool(io.cut_off_message(path)))
+                samples = sum(block.size for block in blocks)
+                print(rate, samples, bool(io.cut_off_message(path, 0.0)))
         except AudioError as exc:
             print(exc)
     """

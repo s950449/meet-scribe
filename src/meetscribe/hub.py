@@ -223,7 +223,7 @@ def _clean_log(token: str | None) -> Iterator[None]:
     loggers = [
         logging.getLogger(name)
         for name in list(logging.Logger.manager.loggerDict)
-        if name.split(".")[0] in {"huggingface_hub", "httpx", "httpx2"}
+        if name.split(".")[0] in {"huggingface_hub", "httpx", "httpx2", "httpcore", "httpcore2"}
     ]
     for logger in loggers:
         logger.addFilter(clean)

@@ -486,7 +486,7 @@ def fake_sounddevice(
 
 
 def test_linux_without_parec_needs_an_exact_portaudio_name(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(linux.shutil, "which", lambda name: None)
+    monkeypatch.setattr("shutil.which", lambda name: None)
     session = SyncedWavSession(tmp_path)
     monitor = source("headset.monitor")
     opened = fake_sounddevice(monkeypatch, "headset", "default", "headset.monitor (ALSA)")
@@ -530,6 +530,23 @@ def test_devices_marks_the_defaults(tools: Path, monkeypatch) -> None:
     output = CliRunner().invoke(app, ["devices"]).stdout
     marked = [line.split()[2] for line in output.splitlines() if "(default)" in line]
     assert marked == [HEADSET_MONITOR, HEADSET]
+
+
+@posix
+def test_devices_starts_pactl_by_its_full_path(tools: Path, monkeypatch) -> None:
+    started, run = [], subprocess.run
+
+    def record(command, **kwargs):
+        started.append(command[0])
+        return run(command, **kwargs)
+
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.chdir(tools.parent)
+    # A relative directory comes first, as in PATH=bin:$PATH.
+    monkeypatch.setenv("PATH", tools.name + os.pathsep + os.environ["PATH"])
+    assert CliRunner().invoke(app, ["devices"]).exit_code == 0
+    assert started and set(started) == {str(tools / "pactl")}
 
 
 def test_run_rejects_system_without_a_source(tmp_path: Path, monkeypatch) -> None:
@@ -769,3 +786,42 @@ def test_macos_helper_that_crashes_later_leaves_the_mic_recording(tmp_path: Path
     )
     assert "display gone" in next(e.message for e in events if e.status == "warning")
     assert [track.track_id for track in result.tracks] == ["mic", "system"]
+
+
+def _open_parec(tmp_path: Path) -> None:
+    device = linux.AudioDevice(id="1", name="mic", kind="mic", api="pulse")
+    linux._open_source(device, "mic", SyncedWavSession(tmp_path / "take"), 16000)
+
+
+def test_pulse_programs_from_a_relative_path_entry_are_absolute(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "bin").mkdir()
+    for name in ("pactl", "parec"):
+        (tmp_path / "bin" / name).write_text("")
+        (tmp_path / "bin" / name).chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "bin")
+    started = []
+
+    def refuse(command, **kwargs):
+        started.append(command[0])
+        raise OSError("not started")
+
+    monkeypatch.setattr(linux.subprocess, "Popen", refuse)
+    monkeypatch.setattr(linux.subprocess, "run", refuse)
+    for call in (linux.list_pulse_sources, linux.default_pulse_devices):
+        with pytest.raises(AudioError, match="not started"):
+            call()
+    with pytest.raises(AudioError, match="not started"):
+        _open_parec(tmp_path)
+    folder = tmp_path / "bin"
+    assert started == [str(folder / "pactl"), str(folder / "pactl"), str(folder / "parec")]
+
+
+def test_guard_still_stops_the_real_recorder(tmp_path: Path, monkeypatch) -> None:
+    # The lookup finds a parec outside the tests' directory, as it would the real one. Nothing
+    # exists at this path, so that nothing could start even without the guard.
+    monkeypatch.setattr("meetscribe.programs.shutil.which", lambda name: f"/nonexistent/{name}")
+    with pytest.raises(AudioError, match="Tests must not open a real input stream"):
+        _open_parec(tmp_path)

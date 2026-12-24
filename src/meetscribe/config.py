@@ -18,6 +18,7 @@ from pathlib import Path
 from meetscribe import files
 from meetscribe.errors import ConfigError
 from meetscribe.net import display_url, is_loopback
+from meetscribe.programs import expand_home
 
 DEFAULT_ASR_MODEL = "MediaTek-Research/Breeze-ASR-25"
 DEFAULT_FALLBACK_MODEL = "openai/whisper-large-v3-turbo"
@@ -251,7 +252,7 @@ def default_config_path(
     home_dir = Path.home() if home is None else home
     xdg = env.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
-        return Path(xdg).expanduser() / "meetscribe" / "config.toml"
+        return expand_home(xdg, "XDG_CONFIG_HOME") / "meetscribe" / "config.toml"
     return home_dir / ".config" / "meetscribe" / "config.toml"
 
 
@@ -269,10 +270,10 @@ def locate_config_file(
 
     env = os.environ if environ is None else environ
     if explicit is not None:
-        return Path(explicit).expanduser(), True
+        return expand_home(explicit, "--config"), True
     configured = env.get("MEETSCRIBE_CONFIG", "").strip()
     if configured:
-        return Path(configured).expanduser(), True
+        return expand_home(configured, "MEETSCRIBE_CONFIG"), True
     return default_config_path(environ=env, home=home), False
 
 
@@ -395,7 +396,7 @@ def apply_overrides(config: AppConfig, overrides: Mapping[str, object]) -> AppCo
     if "sample_rate" in overrides and overrides["sample_rate"] is not None:
         capture = replace(capture, sample_rate=_as_int(overrides["sample_rate"], "sample_rate"))
     if "output_dir" in overrides and overrides["output_dir"] is not None:
-        output_dir = Path(str(overrides["output_dir"])).expanduser()
+        output_dir = expand_home(str(overrides["output_dir"]), "output_dir")
     if "speaker_map" in overrides and overrides["speaker_map"] is not None:
         incoming = overrides["speaker_map"]
         if not isinstance(incoming, Mapping):
@@ -459,7 +460,7 @@ def _merge_toml(config: AppConfig, data: Mapping[str, object]) -> AppConfig:
     output_dir = config.output_dir
 
     if "output_dir" in data:
-        output_dir = Path(str(data["output_dir"])).expanduser()
+        output_dir = expand_home(str(data["output_dir"]), "output_dir")
 
     asr_table = _table(data.get("asr"), "asr")
     if "backend" in asr_table:

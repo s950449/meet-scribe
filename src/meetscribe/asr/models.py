@@ -39,6 +39,19 @@ OPENVINO_DIRS = {
     TURBO: "whisper-large-v3-turbo-ov",
 }
 
+# Other names of the same checkpoint, for which the exported turbo model is no substitute.
+_TURBO_NAMES = {
+    TURBO,
+    "turbo",
+    "large-v3-turbo",
+    "whisper-large-v3-turbo",
+    "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    MLX_REPOS[TURBO],
+}
+
+# The converted copies that stand in for another model.
+SUBSTITUTE_FILES = {GGML_FILES[TURBO], OPENVINO_DIRS[TURBO]}
+
 _OPENVINO_MARKERS = (
     "openvino_encoder_model.xml",
     "openvino_decoder_model.xml",
@@ -127,7 +140,14 @@ def resolve_openvino_dir(
     wanted_name = OPENVINO_DIRS.get(selected, OPENVINO_DIRS[TURBO])
     wanted = model_dir / wanted_name
     if _is_openvino_dir(wanted):
-        return wanted, note
+        if selected == BREEZE or selected in _TURBO_NAMES:
+            return wanted, note
+        warning = (
+            f"There is no known OpenVINO IR for {selected}. Using {wanted.name} instead. "
+            "To use your own, export it with scripts/export_openvino.py and set [asr].model "
+            "to the path of its directory."
+        )
+        return wanted, join_notes(warning, note)
 
     if selected == BREEZE:
         turbo = model_dir / OPENVINO_DIRS[TURBO]
@@ -140,6 +160,24 @@ def resolve_openvino_dir(
         raise ModelMissing(join_notes(_openvino_missing(model_dir, wanted, turbo), note))
     missing = _openvino_missing(model_dir, wanted, model_dir / OPENVINO_DIRS[TURBO])
     raise ModelMissing(join_notes(missing, note))
+
+
+def is_substitute(saved: str, model: str, fallback_model: str) -> bool:
+    """Whether a saved transcript used a converted turbo that was not asked for.
+
+    This is for when the lookup fails, which would say it otherwise.
+    """
+
+    selected = model.strip() or fallback_model.strip()
+    if Path(saved).name not in SUBSTITUTE_FILES:
+        return False
+    try:
+        if local_path(selected) is not None:
+            return False  # An explicit path never has a substitute.
+    except ModelMissing:
+        return False
+    turbo = selected in _TURBO_NAMES or f"{_slug(selected)}.bin" in SUBSTITUTE_FILES
+    return not turbo
 
 
 def existing_path(model: str) -> Path | None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +14,7 @@ from meetscribe.audio.portaudio import SoundDeviceStream
 from meetscribe.audio.record import StreamOpener, run_synced_recording
 from meetscribe.audio.sync import ChunkCallback, SyncedWavSession
 from meetscribe.errors import AudioError, BackendNotInstalled
+from meetscribe.programs import find_program
 from meetscribe.types import CaptureCapabilities, CaptureResult, ProgressEvent
 
 LATENCY_MS = 50  # Requested from the server.
@@ -100,7 +100,7 @@ class LinuxCapture:
 
 
 def list_pulse_sources() -> list[AudioDevice]:
-    pactl = shutil.which("pactl")
+    pactl = find_program("pactl")
     if pactl is None:
         return _sources_from_sounddevice()
     completed = _pactl(pactl, "list", "short", "sources")
@@ -114,7 +114,7 @@ def list_pulse_sources() -> list[AudioDevice]:
 
 def default_pulse_devices() -> tuple[str, str]:
     """Names of the default source and sink, or "" where the server reports none."""
-    pactl = shutil.which("pactl")
+    pactl = find_program("pactl")
     if pactl is None:
         return "", ""
     found = []
@@ -170,7 +170,7 @@ def _open_source(
     if device.api == "portaudio":
         index = int(device.id)
         return SoundDeviceStream(index, track_id, session, sample_rate, extra="capture-linux")
-    parec = shutil.which("parec")
+    parec = find_program("parec")
     if parec is None:
         index = _portaudio_index(device.name)
         return SoundDeviceStream(index, track_id, session, sample_rate, extra="capture-linux")

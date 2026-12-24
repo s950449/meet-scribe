@@ -18,13 +18,14 @@ from meetscribe.audio.devices import parse_pactl_short
 from meetscribe.audio.linux import default_pulse_devices
 from meetscribe.config import AppConfig, is_local_provider, load_config, parse_speaker_map
 from meetscribe.errors import MeetscribeError
-from meetscribe.events import ProgressEvent, StdioSink
+from meetscribe.events import OncePerRun, ProgressEvent, StdioSink
 from meetscribe.hardware import detect_hardware, recommended_asr, recommended_capture
 from meetscribe.llm.profiles import select_active_llm
 from meetscribe.net import display_url
 from meetscribe.pipeline import check_output, record_audio, run_meeting, summarize_file
 from meetscribe.privacy import apply_privacy_defaults
 from meetscribe.probe import describe_backend
+from meetscribe.programs import find_program
 from meetscribe.publish import count_matching, flush_command, flush_outbox, publish_note
 from meetscribe.registry import build_registry
 
@@ -397,18 +398,19 @@ def run(
             chunk_seconds=chunk_seconds,
         )
         _apply_no_polish(config, no_polish)
+        once = OncePerRun(sink)  # The live text and the final transcript use the same model.
         mic = source
         if mic is None:
             if output is not None:
                 check_output(output)  # Before the meeting rather than after it.
-            mic = record_audio(config, output_dir, duration_s=duration, live=live, sink=sink)
+            mic = record_audio(config, output_dir, duration_s=duration, live=live, sink=once)
         result = run_meeting(
             config,
             mic=mic,
             system=system,
             output=output,
             title=title,
-            sink=sink,
+            sink=once,
             do_polish=not no_polish,
             do_summary=True,
             keep_audio=keep_audio,
@@ -549,7 +551,11 @@ def backends(
 
     hardware = detect_hardware()
     registry = build_registry()
-    config = _config(ctx, llm_provider=llm_provider, llm_model=llm_model)
+    try:
+        config = _config(ctx, llm_provider=llm_provider, llm_model=llm_model)
+    except MeetscribeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     payload = {
         "hardware": {
             "system": hardware.system,
@@ -719,13 +725,12 @@ def _format_backends(payload: dict) -> str:
 
 def _device_report() -> str:
     import platform
-    import shutil
     import subprocess
 
     system = platform.system()
     lines = [f"Capture devices ({system})"]
     if system == "Linux":
-        pactl = shutil.which("pactl")
+        pactl = find_program("pactl")
         if pactl is None:
             lines.append(
                 "  pactl is not installed. Install PipeWire or PulseAudio "
@@ -754,7 +759,7 @@ def _device_report() -> str:
         for source in sources:
             mark = "  (default)" if (source.kind, source.name) in defaults else ""
             lines.append(f"  {source.kind:<8} {source.id:>4}  {source.name}{mark}")
-        if shutil.which("parec") is None:
+        if find_program("parec") is None:
             lines.append("  parec was not found. Install pulseaudio-utils or libpulse to record.")
         lines.append("  Record with meetscribe record. Ctrl+C stops.")
         return "\n".join(lines)

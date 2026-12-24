@@ -20,21 +20,30 @@ import numpy as np
 
 from meetscribe import files
 from meetscribe.audio.ffmpeg import decode_audio
+from meetscribe.audio.joined import joined_lengths, joined_message, mpeg_seconds
 from meetscribe.audio.limits import AudioRefused, check_sample_rate, max_audio_seconds, too_long
+from meetscribe.audio.truncation import missing_end
 from meetscribe.checkpoint import make_private_dir, private_opener
 from meetscribe.errors import AudioError
+from meetscribe.programs import find_program
 from meetscribe.types import AudioTrack
 
 T = TypeVar("T")
 Blocks = Iterator[np.ndarray]  # Mono float32 samples in ``[-1, 1]``.
 BLOCK_SAMPLES = 1024 * 1024
 WAV_HEADER_BYTES = 44
+# libsndfile leaves out what the encoder added, which is less than this for one file.
+MP3_SLACK_FRAMES = 8
 FMT_BYTES = 40  # The longest fmt chunk that PCM uses.
 TARGET_SAMPLE_RATE = 16_000
 
 
 class NoAudio(AudioError):
     """The file is certainly empty. Zero samples from a reader do not prove that."""
+
+
+class PartlyRead(AudioError):
+    """The reader stops before the end of the audio in the file."""
 
 
 def probe_wav(path: Path) -> tuple[int, int, int]:
@@ -84,7 +93,9 @@ def _read(path: Path, use: Callable[[int, Blocks], T]) -> T:
             return use(rate, _within_limit(path, rate, blocks))
     except AudioRefused:
         raise
-    except AudioError:
+    except AudioError as problem:
+        if isinstance(problem, PartlyRead) and find_program("ffmpeg") is None:
+            raise
         with tempfile.TemporaryDirectory(prefix="meetscribe-decode-") as directory:
             decoded = Path(directory) / "audio.wav"
             decode_audio(path, decoded)
@@ -175,11 +186,20 @@ def _riff_ends_early(path: Path, start: int, length: int, fmt: bytes) -> bool:
     return min(start + length, path.stat().st_size) - riff_end > byte_rate / 10
 
 
-def cut_off_message(path: Path) -> str | None:
-    """Say so when a WAV holds less audio than its header promises."""
+def reading_problems(path: Path, decoded_s: float) -> list[str]:
+    """What to tell the user about a file that was read, but perhaps not completely."""
+
+    checks = (cut_off_message, unread_message)
+    found = [_quietly(check, path, decoded_s) for check in checks]
+    return [problem for problem in found if problem]
+
+
+def cut_off_message(path: Path, decoded_s: float) -> str | None:
+    """Say so when a file holds less audio than its header promises."""
 
     if (found := _data_chunk(path)) is None:
-        return None
+        problem = missing_end(path, decoded_s)
+        return problem and f"{path.name} {problem}. Continuing with the audio it holds."
     start, length, fmt = found
     byte_rate = int.from_bytes(fmt[8:12], "little")
     present = path.stat().st_size - start
@@ -201,6 +221,13 @@ def cut_off_message(path: Path) -> str | None:
         f"{path.name} is cut off: its header promises {length / byte_rate:.1f}s of audio, but the "
         f"file holds {present / byte_rate:.1f}s. Continuing with that part."
     )
+
+
+def unread_message(path: Path, decoded_s: float) -> str | None:
+    """Say so when the file consists of joined files and not all of them were read."""
+
+    found = _data_chunk(path)
+    return joined_message(path, decoded_s, found[0] if found else 1)
 
 
 def resample_linear(samples: np.ndarray, origin_rate: int, target_rate: int) -> np.ndarray:
@@ -353,6 +380,13 @@ def _read_soundfile(path: Path) -> Iterator[tuple[int, Blocks]]:
             "or convert with ffmpeg to 16-bit WAV."
         ) from exc
 
+    partly = PartlyRead(
+        f"{path.name} consists of joined files or is damaged, and libsndfile reads only the "
+        "first part. Install ffmpeg and put it on PATH to read all of it."
+    )
+    if _quietly(joined_lengths, path):
+        raise partly
+
     def blocks() -> Blocks:
         total = 0
         while True:
@@ -366,6 +400,10 @@ def _read_soundfile(path: Path) -> Iterator[tuple[int, Blocks]]:
             yield data.mean(axis=1)
         if not total:  # Also for audio that libsndfile cannot size, such as a cut-off OGG.
             raise AudioError(f"libsndfile found no samples in {path.name}")
+        if handle.format == "MP3" and (found := _quietly(mpeg_seconds, path)):
+            seconds, frame = found
+            if seconds - total / handle.samplerate > MP3_SLACK_FRAMES * frame:
+                raise partly
 
     try:
         handle = sf.SoundFile(str(path))
@@ -374,3 +412,12 @@ def _read_soundfile(path: Path) -> Iterator[tuple[int, Blocks]]:
     with handle:
         count = max(1, BLOCK_SAMPLES // handle.channels)
         yield int(handle.samplerate), blocks()
+
+
+def _quietly(check: Callable[..., T], *args: object) -> T | None:
+    """The result of a check that only adds a warning, so that it can never stop a run."""
+
+    try:
+        return check(*args)
+    except Exception:
+        return None

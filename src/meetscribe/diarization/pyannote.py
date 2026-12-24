@@ -17,6 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from meetscribe import files
 from meetscribe.diarization.simple import MIC_SPEAKER
 from meetscribe.errors import BackendNotInstalled, MeetscribeError
 from meetscribe.events import log_event
@@ -125,7 +126,14 @@ class PyannoteDiarizer:
             )
             pipeline = Pipeline.from_pretrained(str(snapshot / "config.yaml"))
         else:
-            if Path(repo).exists():
+            try:
+                shadowed = files.exists(Path(repo))
+            except MeetscribeError as exc:
+                raise MeetscribeError(
+                    f"{exc}. pyannote would load a directory of that name instead of the model. "
+                    f"Correct {MODEL_ENV}, or run from another directory."
+                ) from exc
+            if shadowed:
                 raise MeetscribeError(
                     f"{repo} also exists in the current directory, and pyannote would load that. "
                     f"Set {MODEL_ENV} to ./{repo} to use it, or run from another directory."

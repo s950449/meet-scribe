@@ -1,12 +1,13 @@
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from meetscribe.config import AppConfig
 from meetscribe.document import load_document
 from meetscribe.errors import MeetscribeError
-from meetscribe.pipeline import _asr_model, run_meeting
+from meetscribe.pipeline import _asr_model, _model_label, run_meeting
 from meetscribe.registry import build_registry
 from meetscribe.types import MeetingSummary, SpeakerTurn
 from test_pipeline import FakeAsr, _write_silence
@@ -401,11 +402,183 @@ def test_model_version_names_what_is_loaded(tmp_path, monkeypatch):
     config = AppConfig()
     for name in ("small", "openai/whisper-small", small, f"{small}@{PINNED_REVISIONS[small]}"):
         config.asr.model = name
-        assert _asr_model(config, "faster-whisper") == f"{small}@{PINNED_REVISIONS[small]}"
+        assert _asr_model(config, "faster-whisper")[0] == f"{small}@{PINNED_REVISIONS[small]}"
     config.asr.model = "small@v2"
-    assert _asr_model(config, "faster-whisper") == f"{small}@v2"
+    assert _asr_model(config, "faster-whisper")[0] == f"{small}@v2"
     config.asr.model = "./missing"
-    assert _asr_model(config, "faster-whisper") is None
-    assert _asr_model(config, "openai-api") is None
+    assert _asr_model(config, "faster-whisper")[0] is None
+    assert _asr_model(config, "openai-api")[0] is None
     assert model_version("acme/other") == "acme/other@main"
     assert model_version("./model") == str(tmp_path.resolve() / "model")
+
+
+OPENVINO = ("breeze-asr-25-ov", "whisper-large-v3-turbo-ov")
+GGML = ("ggml-breeze-asr-25.bin", "ggml-large-v3-turbo.bin")
+
+
+def _install(path):
+    if path.suffix == ".bin":
+        path.write_bytes(b"ggml")
+    else:
+        path.mkdir()
+        (path / "generation_config.json").write_text("{}")
+
+
+class Substitutes:
+    """Runs with the real lookup of the model, but without its backend."""
+
+    def __init__(self, tmp_path, backend, models):
+        self.args = setup(tmp_path)
+        self.config = self.args["config"]
+        self.config.asr.backend = backend
+        self.config.asr.model_dir = str(models)
+        models.mkdir()
+        self.checkpoint = self.args["work_dir"] / "checkpoint.json"
+
+    def __call__(self, **options):
+        """The tracks that were recognized again, and the warnings. Keeps the used model."""
+        asr, events = CountingAsr(), []
+        sink = SimpleNamespace(emit=events.append)
+        registry = _registry(asr, None)
+        run_meeting(**self.args, registry=registry, do_summary=False, sink=sink, **options)
+        used = [
+            dict(event.data)["used_model"] for event in events if "used_model" in dict(event.data)
+        ]
+        self.used = used[0] if used else None
+        return asr.calls, [event.message for event in events if event.status == "warning"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "names"), [("openvino", OPENVINO), ("vulkan", GGML), ("whisper.cpp", GGML)]
+)
+def test_resume_uses_the_requested_model_once_it_is_there(tmp_path, backend, names):
+    models = tmp_path / "models"
+    run = Substitutes(tmp_path, backend, models)
+    breeze, turbo = (models / name for name in names)
+    _install(turbo)
+    assert run() == (["mic", "system"], [])  # The fake backend does not warn.
+    calls, (warning,) = run(resume=True)  # Once, not for each track.
+    assert calls == [] and "Breeze" in warning and turbo.name in warning
+    assert run.used == turbo.name
+
+    # The warning stays when the lookup fails.
+    turbo.rename(tmp_path / "away")
+    calls, (warning,) = run(resume=True)
+    assert calls == [] and turbo.name in warning and str(tmp_path) not in warning
+    assert run.used == turbo.name
+    (tmp_path / "away").rename(turbo)
+
+    _install(breeze)
+    assert run(resume=True) == (["mic", "system"], [])
+    assert run(resume=True) == ([], [])
+    assert run.used == breeze.name
+
+    # Nothing is made worse, and nothing stops, when models go away.
+    breeze.rename(tmp_path / "away")
+    assert run(resume=True) == ([], [])
+    turbo.rename(tmp_path / "away too")
+    assert run(resume=True) == ([], [])
+
+
+@pytest.mark.parametrize("backend", ["openvino", "vulkan"])
+def test_older_checkpoint_without_a_model_is_reused(tmp_path, backend):
+    models = tmp_path / "models"
+    run = Substitutes(tmp_path, backend, models)
+    for name in (*OPENVINO, *GGML):
+        _install(models / name)
+    run()
+    data = json.loads(run.checkpoint.read_text())
+    assert all(data["entries"][f"asr:{track}"].pop("model") for track in ("mic", "system"))
+    run.checkpoint.write_text(json.dumps(data))
+    assert run(resume=True) == ([], [])
+
+
+def test_model_directory_is_the_one_of_the_backend(tmp_path, monkeypatch):
+    config = AppConfig()
+    monkeypatch.setenv("MEETSCRIBE_MODEL_DIR", str(tmp_path))
+    _install(tmp_path / OPENVINO[0])
+    assert _asr_model(config, "openvino") == (str(tmp_path / OPENVINO[0]), None)
+    asr = build_registry().create("asr", "openvino", config)
+    assert asr.model_dir == tmp_path
+    config.asr.model_dir = "~no-such-user-here/x"
+    assert _asr_model(config, "openvino") == (None, None)
+
+
+def test_reused_substitute_of_faster_whisper_is_named_without_a_warning(tmp_path):
+    args, events = setup(tmp_path), []
+    args["config"].asr.backend = "faster-whisper"
+    sink = SimpleNamespace(emit=events.append)
+    for resume in (False, True):
+        events.clear()
+        registry = _registry(CountingAsr(), None)
+        run_meeting(**args, registry=registry, do_summary=False, sink=sink, resume=resume)
+    (note,) = [event for event in events if "faster-whisper will load" in (event.message or "")]
+    assert note.status is None
+
+
+def test_no_substitute_warning_when_turbo_was_requested(tmp_path):
+    models = tmp_path / "models"
+    run = Substitutes(tmp_path, "openvino", models)
+    run.config.asr.model = "large-v3-turbo"
+    _install(models / OPENVINO[1])
+    run()
+    (models / OPENVINO[1]).rename(tmp_path / "away")
+    assert run(resume=True) == ([], [])
+    run.config.asr.model = str(tmp_path / OPENVINO[1])  # An explicit path.
+    (tmp_path / "away").rename(tmp_path / OPENVINO[1])
+    run()
+    (tmp_path / OPENVINO[1]).rename(tmp_path / "away")
+    assert run(resume=True) == ([], [])
+
+
+def test_used_model_of_each_track(tmp_path):
+    models = tmp_path / "models"
+    run = Substitutes(tmp_path, "openvino", models)
+    breeze, turbo = OPENVINO
+    _install(models / turbo)
+    run()
+    _install(models / breeze)
+    data = json.loads(run.checkpoint.read_text())
+    data["entries"]["asr:mic"]["model"] = str(models / breeze)
+    run.checkpoint.write_text(json.dumps(data))
+    (models / breeze).rename(tmp_path / "away")  # Keeps the better transcript.
+    assert run(resume=True)[0] == []
+    assert run.used == f"mic: {breeze}; system: {turbo}"
+    data["entries"]["asr:mic"].pop("model")  # As in an older checkpoint.
+    run.checkpoint.write_text(json.dumps(data))
+    run(resume=True)
+    assert run.used == f"mic: unknown; system: {turbo}"
+    data["entries"]["asr:system"].pop("model")
+    run.checkpoint.write_text(json.dumps(data))
+    run(resume=True)
+    assert run.used == ""
+
+
+@pytest.mark.parametrize(
+    ("model", "label"),
+    [
+        ("whisper-1", "whisper-1"),
+        ("/srv/models/a.bin", "a.bin"),
+        ("https://user:key@host/v1", ""),
+        ("", ""),
+        ("u:pw@h.example/v1", ""),
+        ("file:/home/alice/m.bin", ""),
+        ("home/alice/m.bin", ""),
+        (" /home/alice/m.bin", "m.bin"),
+        (" acme/other@v2 ", "acme/other@v2"),
+        ("/home/alice/u:pw@h", ""),
+    ],
+)
+def test_used_model_of_a_server(tmp_path, model, label):
+    run = Substitutes(tmp_path, "openai-api", tmp_path / "models")
+    run.config.asr.model = model
+    run.config.asr.server_url = "http://127.0.0.1:9/fake-secret"
+    for resume in (False, True):
+        run(resume=resume)
+        assert run.used == label
+
+
+def test_model_label_has_no_folders():
+    paths = (r"C:\Users\me\m.bin", "C:/Users/me/m.bin", "~/m.bin", "./m.bin", r"..\m.bin")
+    assert {_model_label(path) for path in paths} == {"m.bin"}
+    assert _model_label("acme/other@v2") == "acme/other@v2"

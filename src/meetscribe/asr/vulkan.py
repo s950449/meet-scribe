@@ -66,7 +66,7 @@ class VulkanWhisperAsr:
             model_dir,
         )
         if warning and on_event is not None:
-            on_event(log_event("asr", warning, model=str(model_path)))
+            on_event(log_event("asr", warning, status="warning", model=str(model_path)))
         chosen = language if language is not None else blank_language(self.language)
         binary = find_whisper_cli(self.whisper_cpp_bin)
         if binary is not None or self._runner is not None:
